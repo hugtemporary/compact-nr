@@ -42,7 +42,10 @@ It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ra
 
 ## Waiting for the user
 
-- **Three decisions of round 5** (NATIVE §N21): the 16-channel ends (§O20), small padding (§O29), `NR_PTX=12` on the FP16 path (§O27).
+- **Two decisions of round 5** (NATIVE §N21): the 16-channel ends (§O20) and small padding (§O29). New for the first (lab round, `reports/lab/2-results.md`): joined
+  with INT8 it gives 7.15 ms against 8.3 on machine A, closer to FP16 than the FP8 path is, and it no longer costs card memory. Sheets: `native/out/examples_lab/`.
+- **`NR_NGX_CONTROLS` on or off by default** (`reports/lab/controls.md`): on, a host's own sliders for the original DLL act; hosts nobody touched lose half of the effect or more.
+- **AMD stays on Vulkan?** (`reports/lab/amd-hip.md`): recommended until an AMD card has run the kit.
 - Sending `native/out/kit_rtx20.zip` to the tester with the RTX 2080 Ti, when he is available (§O22).
 
 ## Waiting for hardware
@@ -62,6 +65,9 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 
 ## Not started
 
+- **Half of the global blocks each frame** (`reports/lab/reuse.md`): blocks 0 to 3 on even frames, 4 to 7 on odd ones, the rest from the frame before. At most 0.73 ms of
+  6.2 on FP8. Its error in PyTorch is below the FP8 path's on both sequences. First: a detector of cuts that come without a reset flag; then three captured graphs, off by default.
+- A `.narrow` file in the released DLL: it is read from a file only, not from the resources of `embed.cuh`.
 - `m16n8k16` at 720p (§N21): a register limit by size, or `NR_V2_ROWS=12`.
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test

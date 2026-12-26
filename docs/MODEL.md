@@ -221,5 +221,5 @@ the Direct3D adapter (`nr_d3d12_features` bit 16). The intensity keeps its own e
   running gives the bits of an engine that had the setting from the start.
 - **The `.qcal` and `.gcal` were made at the shipped values.** They hold no lift and no gain. Far from the shipped
   values FP8 leaves FP16: 1.1e-2 of MSE with everything at its largest.
-- **What the player sets** is the intensity, `style`, `tone`, `structure` and `skin` (DECISIONS §D55); the other fields stay at 1.
+- **What the player sets** is the intensity, `style`, `tone`, `structure` and `skin` (DECISIONS §D55), or a host's `DLSSNR.*` controls (INTEGRATION §I14); the other fields stay at 1.
   Presets A to H (§M5) remain only in the F10 menus of the patched hosts.
