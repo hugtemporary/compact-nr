@@ -68,6 +68,10 @@ __device__ __forceinline__ void unit8_(unsigned (&d)[R][4][2], Fragment&& fragme
     const float4* scale = reinterpret_cast<const float4*>(w.scale) + unit * 8 + 2 * (threadIdx.x & 3);
     const float4 s0 = scale[0], s1 = scale[1];
     const float2 by[4] = {make_float2(s0.x, s0.y), make_float2(s0.z, s0.w), make_float2(s1.x, s1.y), make_float2(s1.z, s1.w)};
+    // i8_halves_short in one instruction a sum: the scales leave their last four bits empty (i8_unit), so 1.5 * 2^23 * scale is exact.
+    float2 start[4];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) start[q] = make_float2(-12582912.f * by[q].x, -12582912.f * by[q].y);
     #pragma unroll
     for (int m = 0; m < R; ++m) {
         #pragma unroll
@@ -75,7 +79,8 @@ __device__ __forceinline__ void unit8_(unsigned (&d)[R][4][2], Fragment&& fragme
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const unsigned x = acc[m][q][2 * h], y = acc[m][q][2 * h + 1];
-                d[m][q][h] = SHORT ? i8_halves_short(x, y, by[q]) : i8_halves(x, y, by[q]);
+                if constexpr (SHORT) d[m][q][h] = bits(__floats2half2_rn(fmaf(__uint_as_float(x), by[q].x, start[q].x), fmaf(__uint_as_float(y), by[q].y, start[q].y)));
+                else d[m][q][h] = i8_halves(x, y, by[q]);
             }
         }
     }

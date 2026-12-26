@@ -50,6 +50,7 @@
             check(cudaMemcpy(host.data(), scale, n * sizeof(float), cudaMemcpyDeviceToHost), "read INT8 scales");
             scales.insert(scales.end(), host.begin(), host.end());
         }
+        for (float& s : scales) { uint32_t u; std::memcpy(&u, &s, 4); u &= ~15u; std::memcpy(&s, &u, 4); }   // unit8_ (mid_i8.cuh)
         return {data, i8_lanes(scales)};
     }
     Mid8W i8_mid_ffn(const std::string& prefix, const Layer& layer, int c) {
@@ -149,4 +150,4 @@
     }
 
     Mid8Level mid8_[2][levels]{};   // [encoder, decoder][level]
-    int i8_mid_shape_[4] = {0, 0, 0, 0};
+    int i8_mid_shape_[4] = {0, 0, 0, 1};   // the fastest on machine A at 1080p (2026-12-27); 0 and 1 are close at 256 channels, 0 leaves the scratch buffer alone
