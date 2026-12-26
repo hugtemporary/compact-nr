@@ -37,7 +37,8 @@ These come from repeated corrections by the model's author and the user. Breakin
   them as high-level CUDA C or generic cuBLAS calls (KERNELS §K1).
 - **R2 — Use exactly the prescribed MMA instructions** (KERNELS §K2). No "temporary" FMA variant: the memory layout
   depends on the instruction and would have to be redone.
-- **R3 — FP16 accumulation everywhere.** Never an FP32 DWConv. V1 is FP8 end to end.
+- **R3 — FP16 accumulation everywhere.** Never an FP32 DWConv. V1 is FP8 end to end. One exception: the s32 sums of the
+  RTX 30's INT8 products (DECISIONS §D57).
 - **R4 — Throughput first.** Do not chase bit-exact parity. Tolerance is an output MSE around 0.01, plus example
   frames given to the user for a perceptual check (QUANTIZATION §Q5).
 - **R5 — V2 uses only operations Turing supports.** V1 may use anything SM89+ offers.

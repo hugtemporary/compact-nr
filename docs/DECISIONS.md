@@ -463,6 +463,19 @@ adapter their entries refuse (`vulkan/src/route.cpp`).
 Open until an AMD card has run it: the 32-channel blocks in FP16 on RDNA4 (10 to 15 times closer, cost unknown; FP8 until then),
 half resolution as the default on slow cards, who gets the kit (§O13). Source: `docs/reports/round5/amd.md`, section 8.
 
+### D57. The RTX 30 runs INT8 operands with s32 sums where that is faster: an exception to R3 (2026-12-27, user)
+s8 `m16n8k32` has no other accumulator than s32. The exception covers the sums of those MMAs on sm_80 to sm_88 only: state, gains,
+depthwise convolutions and activations stay FP16, V1 and the RTX 20 are untouched. Not on the RTX 20: two engines ran INT8 slower
+than FP16 on an RTX 2080 Ti (nr-dropin 14.2 against 13.3 ms; the author's 105 against 78). FP16 stays the way back for every stage.
+
+### D58. A plan may choose FP16 or INT8 stage by stage (2026-12-27, user)
+An exception to D35, whose rule (same bytes) holds for every other switch. Only for `NR_INT8`, and only for stages that have passed the
+quality gate: the picture may then differ slightly between two cards. Within one choice of stages the launch shapes give the same bytes.
+
+### D59. `NR_PTX=12` waits for an RTX 2080 Ti (2026-12-27, user)
+Answers the default half of O27: about 0.5 ms on the SM75 image on machine A, a rounding of its own (1 code at most). It becomes the RTX 20's
+default when a real one has shown the gain.
+
 ### D13. External checkouts live in `third_party/`, untracked (2026-12-22)
 `third_party/open-dlss` at `b9d4f7e8dc04a946a60207db73330177a586f1f1`, the commit Bandaid's bridge was written
 against. `third_party/larp-more-better` at `82a3657` (release v0.8.1).

@@ -8,6 +8,7 @@ model/
 *.fp16
 *.qcal
 *.gcal
+*.i8cal
 *.npz
 *.npy
 pair_*/

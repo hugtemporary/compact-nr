@@ -17,6 +17,7 @@
 // and launch orders that give the same output bit for bit (NATIVE N13, N15), so a plan cannot change the picture. A switch
 // with a quality cost (NR_PADDING, NR_EDGE bit 8, the term counts, ...) is never read from a plan, and neither is one that
 // gives another rounding of the same path (NR_V2_ONEPASS, NR_MID16 without bit 8).
+// One exception, by decision: NR_INT8 (D58).
 // No file, or NR_PLAN=0: every switch comes from the environment as before, bit for bit, and the log's line is the same.
 #pragma once
 #include <cstdio>
@@ -68,7 +69,7 @@ inline std::string driver_version() {
 // `allowed`, or the names of the kernel variants the build embeds (ptx.cuh), changes this text: a plan found with another
 // build of the engine would otherwise be applied to switches that no longer mean what was measured. The tuners write it
 // into the plan (`build = ...`, read from the DLL through nr_plan_build()).
-constexpr const char* plan_build = "2026-12-27.2";
+constexpr const char* plan_build = "2026-12-27.3";
 
 // kind 0: one integer in [low, high]. 1: one to three integers in [low, high] separated by ':' (NR_FLOW_DUO). 2: `low` or `high`,
 // nothing between. 4: exactly six integers in [low, high] separated by ',' (NR_FLOW_DOWN, NR_FLOW_UP: the engine takes six or none).
@@ -98,6 +99,11 @@ inline const Allowed* allowed(const std::string& name) {
         // value gives the default's bytes (one the layer does not cut by, or an attention shape off the menu: the default launch).
         {"NR_G16_CUT", 0, 32, 5}, {"NR_G16_TEAM", 1, 16, 5}, {"NR_G16_ROUNDS", 1, 64, 5}, {"NR_G16_ATT", 1, 4, 1},
         {"NR_V2_ROWS", 0, 12, 0}, {"NR_V2_ROWS_CTAS", 0, 64, 1},
+        // INT8 (int8_host.cuh): integer sums give the same bytes in every shape.
+        {"NR_I8_SHAPE", 0, 6, 5},
+        // The one switch here whose values do NOT give the same picture (DECISIONS D58): which stages run on INT8 instead of FP16. Each
+        // has passed the quality gate. For one value of it, all the others in this list still give the same bytes.
+        {"NR_INT8", 0, 127, 0},
     };
     for (const Allowed& a : table) if (name == a.name) return &a;
     return nullptr;

@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..a5468a7 100644
+index 25f8092..eacc332 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5504 @@
+@@ -1,591 +1,5517 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -900,7 +900,9 @@ index 25f8092..a5468a7 100644
 +#include "global_fm.cuh"
 +#include "ptx8.cuh"   // m2/p8
 +#include "global_plan.cuh"
++#include "int8.cuh"
 +#include "global16.cuh"
++#include "global_i8.cuh"
 +#include "gdiag.cuh"
 +#include "options.cuh"
 +
@@ -1090,6 +1092,11 @@ index 25f8092..a5468a7 100644
 +};
 +
 +struct Weight { Half* data; size_t count; float peak; };
++struct Layer8 {   // int8.cuh: the products of a global block, and 1 / (254 step) of the operands its kernels write
++    I8W expand, contract, qkv, project;
++    const Half *entry = nullptr, *hidden = nullptr, *middle = nullptr, *attended = nullptr, *next = nullptr;
++};
++
 +struct Layer {
 +    int channels, phase;
 +    const Half *expand, *expand_grouped, *mid, *contract, *ffn_gain;
@@ -1101,6 +1108,7 @@ index 25f8092..a5468a7 100644
 +    // The same weights in fragment-major layout, for the kernels of mid.cuh (64 to 512 channels).
 +    QW fexpand{}, fgrouped{}, fmid{}, fcontract{}, fvalue{}, fproject{};
 +    int terms = 1;   // E4M3 terms per weight (fp8.cuh)
++    Layer8 i8{};
 +    Block32 one{};   // 32-channel DWConv blocks on SM89+: weights for onepass32.cuh (table == nullptr: not used)
 +    int terms32 = 111;   // E4M3 terms there: expand, contract, value and project
 +    Block32H one16{};   // V2: the same block for onepass32_f16.cuh, FP16 (table == nullptr: not used)
@@ -1200,6 +1208,7 @@ index 25f8092..a5468a7 100644
 +                                          ptx32_k8_ ? "m16n8k8 (ptx_v2_k8)" : "m16n8k16 (ptx_v2)", ptx32_stage_ & 64 ? " the four half-resolution 32-channel blocks;" : "",
 +                                          ptx32_stage_ & 128 ? " `first` and `last` (its feature pixel in front, compose4 behind);" : "");
 +            resources_.ptx.log_summary();
++            if (int8_) nrlog::line("path: NR_INT8=%d: these stages on s8 operands (m16n8k32, s32 sums; int8.cuh)", int8_);
 +        }
 +        if (!has_dwconv_) nrlog::line("WARNING: these weights are not the DWConv model. The fast kernels exist for the DWConv model only (native/out/model_dwconv.fp16, exported from e2e_distill_0007000.pt): expect several times the frame time");
 +        nrlog::line("switches: %s%s", nrlog::switches().c_str(), plan_.summary().c_str());
@@ -1544,6 +1553,7 @@ index 25f8092..a5468a7 100644
 +        // NR_RS_ONE (bit mask): linears that run one E4M3 term although NR_RS_TERMS gives their level two. Bit l:
 +        // the down linear of level l; bit 8 + l: the up linear of level l. A calibration file names its own mask.
 +        if (const char* one = std::getenv("NR_RS_ONE")) rs_one_ = std::atoi(one);
++        int8_setup(weights);   // int8_host.cuh: NR_INT8
 +        load_narrow(weights);   // r5/narrow: NR_NARROW, or "<weights>.narrow" (narrow_file.cuh)
 +        prepare_layers();
 +        release_natural();
@@ -2459,7 +2469,8 @@ index 25f8092..a5468a7 100644
 +            out.qqkv = pack_global(out.qkv, ".attn.qkv.weight", 3 * c, c, 2);
 +            out.qproject = pack_global(out.project, ".attn.project.weight", c, c, 3);
 +        }
-+        if (global && g16_) {
++        if (global && (int8_ & 1)) i8_global_layer(out, prefix, c);
++        else if (global && g16_) {
 +            // Reordered in place: the natural-order tensors of the global blocks (200 MB) have no other reader on
 +            // this path.
 +            // NR_PTX: the products that nr-dropin's kernels run keep the natural order they were loaded in (m16n8k16) or get
@@ -2781,6 +2792,7 @@ index 25f8092..a5468a7 100644
 +    }
 +
 +#include "narrow_host.cuh"   // r5/narrow: the .narrow file, its weights packed, launch_narrow
++#include "int8_host.cuh"
 +
 +    // The memory of every path that a switch may choose. The two that run with none have lists of their own: allocate_shared, allocate_shared16.
 +    void allocate() {
@@ -5265,6 +5277,7 @@ index 25f8092..a5468a7 100644
 +        }
 +        if (layer.phase < 0 && g16_) {
 +            if (ptx_stage_) transform_global_ptx(w * h, layer);   // NR_PTX: nr-dropin's kernels (ptx.cuh)
++            else if (int8_ & 1) transform_global8(w * h, layer);
 +            else transform_global16(w * h, layer);
 +            return;
 +        }

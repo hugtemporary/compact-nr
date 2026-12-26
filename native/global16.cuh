@@ -425,8 +425,9 @@ template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 2, 1, false, false,
 // function runs on the accumulators in registers, and those four words are the A fragment of the four mma16 of
 // P.V. The weights' sum is kept in FP16 per lane and reduced once at the end. v holds v / 16.
 // Result: A-FM16 (a head is two k steps), rows past `tokens` zero.
-template<int WARPS, int MT>
-__global__ void global_attention_h(const Half* q, const Half* k, const Half* v, Half* out, int tokens, int tiles) {
+// CODES: the result as s8 codes, A-FM8 with the steps of the output projection (global_i8.cuh); `out` is then bytes.
+template<int WARPS, int MT, bool CODES>
+__device__ __forceinline__ void global_attention_h_body(const Half* q, const Half* k, const Half* v, void* out, const Half* inverse8, int tokens, int tiles) {
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, j = lane % 4;
     int head = blockIdx.y, m0 = (blockIdx.x * WARPS + warp) * MT;
     if (m0 >= tiles) return;
@@ -503,8 +504,19 @@ __global__ void global_attention_h(const Half* q, const Half* k, const Half* v, 
             #pragma unroll
             for (int n = 0; n < 4; ++n) f[n][h] = live ? bits(__hmul2(h2(acc[m][n][h]), inverse)) : 0u;
         }
-        uint4* cell = reinterpret_cast<uint4*>(out) + (static_cast<size_t>(2 * head) * tiles + m0 + m) * 32 + lane;
-        cell[0] = make_uint4(f[0][0], f[0][1], f[1][0], f[1][1]);
-        cell[static_cast<size_t>(tiles) * 32] = make_uint4(f[2][0], f[2][1], f[3][0], f[3][1]);
+        if constexpr (CODES) {
+            __half2 steps[4];
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) steps[n] = h2(word(inverse8 + 32 * head + 8 * n + 2 * j));
+            reinterpret_cast<uint4*>(out)[(static_cast<size_t>(head) * tiles + m0 + m) * 32 + lane] = to_fragment8(f, steps);
+        } else {
+            uint4* cell = reinterpret_cast<uint4*>(out) + (static_cast<size_t>(2 * head) * tiles + m0 + m) * 32 + lane;
+            cell[0] = make_uint4(f[0][0], f[0][1], f[1][0], f[1][1]);
+            cell[static_cast<size_t>(tiles) * 32] = make_uint4(f[2][0], f[2][1], f[3][0], f[3][1]);
+        }
     }
 }
+template<int WARPS, int MT>
+__global__ void global_attention_h(const Half* q, const Half* k, const Half* v, Half* out, int tokens, int tiles) { global_attention_h_body<WARPS, MT, false>(q, k, v, out, nullptr, tokens, tiles); }
+template<int WARPS, int MT>
+__global__ void global_attention_i8(const Half* q, const Half* k, const Half* v, Byte* out, const Half* inverse8, int tokens, int tiles) { global_attention_h_body<WARPS, MT, true>(q, k, v, out, inverse8, tokens, tiles); }
