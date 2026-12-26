@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..438303d 100644
+index 25f8092..23c091f 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5112 @@
+@@ -1,591 +1,5169 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -1480,6 +1480,8 @@ index 25f8092..438303d 100644
 +        ptx_prepare_fold();   // r5/hmid
 +        release_calibrated();
 +        if (fp8_ && !has_dwconv_) throw std::runtime_error("FP8 path needs the DWConv model");
++        lean_ = lean_path();
++        if (lean_) release_raw();
 +        allocate();
 +        warm();
 +    }
@@ -1828,9 +1830,28 @@ index 25f8092..438303d 100644
 +        if (file.peek() != std::ifstream::traits_type::eof()) throw std::runtime_error("unexpected model data");
 +        Half* base = resources_.allocate<Half>(host.size());
 +        check(upload(base, host.data(), host.size() * sizeof(Half)), "upload weight slab");
-+        for (auto& gain : gains_) gain.device = base + gain.offset;
-+        for (auto& record : records) {
-+            if (!weights_.emplace(record.name, Weight{base + record.offset, record.count, record.peak}).second) {
++        // The small tensors (gains, temperatures) lie in a slab of their own: they are all that the packed paths read of the model's
++        // FP16 values once the matrices are packed, so that the large slab can go (release_raw).
++        size_t small = 0;
++        for (const auto& record : records) if (record.count <= small_tensor) small += (record.count + 127) & ~size_t(127);
++        std::vector<uint16_t> kept(small);
++        Half* const near_base = resources_.allocate<Half>(std::max<size_t>(small, 1));
++        std::vector<Half*> where(records.size());
++        small = 0;
++        for (size_t i = 0; i < records.size(); ++i) {
++            const auto& record = records[i];
++            where[i] = base + record.offset;
++            if (record.count > small_tensor) continue;
++            std::memcpy(kept.data() + small, host.data() + record.offset, record.count * sizeof(uint16_t));
++            where[i] = near_base + small;
++            small += (record.count + 127) & ~size_t(127);
++        }
++        if (small) check(upload(near_base, kept.data(), small * sizeof(Half)), "upload the small tensors");
++        raw_slab_ = base;
++        for (auto& gain : gains_) for (size_t i = 0; i < records.size(); ++i) if (records[i].offset == gain.offset) gain.device = where[i];
++        for (size_t i = 0; i < records.size(); ++i) {
++            const auto& record = records[i];
++            if (!weights_.emplace(record.name, Weight{where[i], record.count, record.peak}).second) {
 +                throw std::runtime_error("duplicate tensor: " + record.name);
 +            }
 +        }
@@ -1938,6 +1959,31 @@ index 25f8092..438303d 100644
 +        resources_.release(calibrated_slab_);   // r5/selftune
 +        calibrated_slab_ = nullptr;
 +        calibrated_.clear();
++    }
++
++    // The FP8 path as it runs with no switch set: what its kernels read and write is known (allocate), and everything else can be left
++    // out. Any other choice keeps the memory of every path. NR_LEAN=0: this one too.
++    bool lean_path() const {
++        if (const char* v = std::getenv("NR_LEAN"); v && std::atoi(v) == 0) return false;
++        for (const char* name : {"NR_STATS", "NR_Q_STATE", "NR_Q_VALUE", "NR_WINDOW_BENCH", "NR_V2_BENCH", "NR_VARIANTS", "NR_GDIAG"}) if (std::getenv(name)) return false;
++        auto one = [](const Layer& layer) { return layer.terms32 == 111 && layer.one.table; };
++        bool blocks32 = one(first_) && one(last_) && first_.one.lift_table && last_.one.head_table;
++        for (int i = 0; i < 2; ++i) blocks32 = blocks32 && one(enc_[0][i]) && one(dec_[0][i]);
++        bool pairs = wdown_[0].w && fup_[0].w;
++        for (int l = 1; l < levels; ++l) pairs = pairs && can_pair(enc_[l]) && can_pair(dec_[l]) && wdown_[l - 1].w && fup_[l - 1].w;
++        return fp8_ && has_dwconv_ && bilinear_ && blocks32 && pairs && !half_ && !stats_ && !narrow_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
++            pair_ == 63 && level_ == 8 && dwb_ == 3 && mid_ && window_mode_ == 1 && !window_skip_ && fp8_min_ == 32 && !fused32_ && !int8_32_ && !rs_old_ && duo_ && (edge_ & 6) == 6 &&
++            onepass_ && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !onepass_compose_ && onepass_skip8_ &&
++            global_e4_ && global_fm_ && global_folded() && !global_skip_ && calibration_out_.empty();
++    }
++    // The model's FP16 matrices (213 MB) are only read while they are packed.
++    void release_raw() {
++        if (!raw_slab_) return;
++        check(cudaStreamSynchronize(stream()), "synchronize before releasing the FP16 weights");
++        auto& memory = resources_.memory;
++        memory.erase(std::remove(memory.begin(), memory.end(), static_cast<void*>(raw_slab_)), memory.end());
++        resources_.release(raw_slab_);
++        raw_slab_ = nullptr;
 +    }
 +
 +    // Source of a tensor's E4M3 packing: its calibrated form when the file has one (load_calibrated).
@@ -2524,23 +2570,29 @@ index 25f8092..438303d 100644
 +        int global_tokens = padded_rows / 4096;
 +        frame_ = resources_.allocate<FrameData>(1);
 +        conditioning_.residual_scale = &frame_->residual_scale;   // set per frame by enqueue (MODEL M4)
-+        valid_ = resources_.allocate<uint8_t>(out_rows);
++        if (!lean_) valid_ = resources_.allocate<uint8_t>(out_rows);
 +        // Four halves per pixel (resample.cuh); the separate passes of NR_RS_OLD=1 use three of them.
 +        history_ = mem(static_cast<size_t>(out_rows) * 4);
 +        warped_ = mem(static_cast<size_t>(out_rows) * 4);
-+        input_ = mem(static_cast<size_t>(std::min(padded_rows, lift_rows)) * 16);
-+        full_ = mem(static_cast<size_t>(padded_rows) * 32);
-+        head_ = mem(static_cast<size_t>(padded_rows) * 4);
-+        pool_ = mem(static_cast<size_t>(padded_rows) * 32 / 4);
-+        up_scratch_ = mem(static_cast<size_t>(padded_rows) * 32 / 4);
++        // lean_ (lean_path): the fields between the blocks are E4M3 bytes, not halves, and nothing runs the kernels of the other paths.
++        // In bytes, P the padded pixels: the skip of `first` 32 P; the pooled field of the 64-channel level 4 P; the up fields of all
++        // levels, which flow::separate puts side by side, 7.75 P; the value fields, side by side as well, 15 P.
++        const size_t halves = lean_ ? 1 : 2, P = static_cast<size_t>(padded_rows);
++        if (!lean_) input_ = mem(static_cast<size_t>(std::min(padded_rows, lift_rows)) * 16);
++        full_ = mem(P * 16 * halves);
++        if (!lean_) head_ = mem(static_cast<size_t>(padded_rows) * 4);
++        pool_ = mem(lean_ ? P * 2 + 4096 : P * 32 / 4);
++        up_bytes_ = lean_ ? P * 8 + 8192 : P * 8 * sizeof(Half);
++        up_scratch_ = mem(up_bytes_ / sizeof(Half));
 +        for (int l = 0; l <= levels; ++l) {
 +            int c = 32 << l;
-+            states_[l] = mem(static_cast<size_t>(padded_rows >> (2 * (l + 1))) * c);
++            states_[l] = mem(static_cast<size_t>(padded_rows >> (2 * (l + 1))) * c / (l >= 1 && l < levels ? 2 / halves : 1));
 +        }
 +        // Full-field value buffer (also the window-ordered attention result of the fused 64+ path, which is
 +        // smaller) and the generic path's convolution buffer; the full-resolution 32-channel blocks are the largest.
-+        dw_a_ = mem(static_cast<size_t>(padded_rows) * 32);
-+        if (has_dwconv_) dw_b_ = mem(static_cast<size_t>(padded_rows) * 32);
++        value_bytes_ = lean_ ? P * 16 : P * 32 * sizeof(Half);
++        dw_a_ = mem(value_bytes_ / sizeof(Half));
++        if (has_dwconv_ && !lean_) dw_b_ = mem(static_cast<size_t>(padded_rows) * 32);
 +        if (fp8_ && onepass_) alt0_ = mem(static_cast<size_t>(padded_rows >> 2) * 32);
 +        if (first_.one.lift_table) features_ = mem(static_cast<size_t>(padded_rows) * 8);   // 16 bytes per pixel (features16.cuh)
 +        if (onepass16_) {
@@ -2626,6 +2678,7 @@ index 25f8092..438303d 100644
 +        zeros_ = mem(1024);
 +        if (level_) prepare_levels();
 +        check(cudaMemsetAsync(zeros_, 0, 1024 * sizeof(Half), stream()), "clear zero row");
++        if (lean_) return;   // what follows is for the paths on cuBLAS and nr-dropin's kernels
 +        size_t span = static_cast<size_t>(global_tokens) * 1024;
 +        size_t work = static_cast<size_t>(std::min(global_tokens, chunk_rows)) * 4096;
 +        int w = geometry_.padded_width, h = geometry_.padded_height;
@@ -5383,7 +5436,7 @@ index 25f8092..438303d 100644
 +            const auto known = std::count_if(chain.begin(), chain.end(), [](const flow::Kernel& k) { return k.kind != flow::OTHER; });
 +            if (known < 2) return false;
 +            const size_t padded_rows = static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height;
-+            flow::separate(chain, padded_rows * 32 * sizeof(Half), padded_rows * 8 * sizeof(Half),   // dw_a_, up_scratch_ (allocate)
++            flow::separate(chain, value_bytes_, up_bytes_,   // dw_a_, up_scratch_ (allocate)
 +                           [this](const void* data, size_t bytes) { return static_cast<CUtexObject>(resources_.texture(data, bytes)); });
 +            flow::Options options;
 +            options.bands = flow_bands_;
@@ -5737,6 +5790,10 @@ index 25f8092..438303d 100644
 +    std::vector<float> global_calibration_;
 +    std::unordered_map<std::string, const Half*> calibrated_;   // load_calibrated
 +    Half* calibrated_slab_ = nullptr;
++    static constexpr size_t small_tensor = 4096;   // values
++    Half* raw_slab_ = nullptr;                      // the model's FP16 values, until release_raw
++    bool lean_ = false;                             // lean_path
++    size_t value_bytes_ = 0, up_bytes_ = 0;         // of dw_a_ and up_scratch_
 +    std::string calibration_out_;
 +    std::array<std::array<std::vector<double>, 4>, 8> calibration_sums_{};
 +    double calibration_rows_ = 0;

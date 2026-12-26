@@ -59,7 +59,6 @@ unsigned kept_next = 0;
 uint32_t made_w = 0, made_h = 0, made_vw = 0, made_vh = 0;
 bool history = false, said_format = false, ever_vectors = false;
 uint64_t told = 0;
-const int NEEDED = 1250;         // MB: the engine takes about 1.2 GB with its working memory; made with 1040 free it filled the card
 ULONGLONG look_again = 0;        // NO_ROOM: when to look at the card's memory next
 ULONGLONG patience = 5000;       // and how long after the next engine that finds no room: longer each time
 Status now_status;
@@ -147,7 +146,8 @@ bool fp8_card() {
     static int known = -1;
     if (known >= 0) return known != 0;
     known = 0;
-    HMODULE m = GetModuleHandleW(L"nvcuda.dll");   // the engine has loaded it and made it ready
+    HMODULE m = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);   // asked before the engine is loaded too; it stays
+    if (auto init = m ? reinterpret_cast<int(__stdcall*)(unsigned)>(GetProcAddress(m, "cuInit")) : nullptr) init(0);
     auto count = m ? reinterpret_cast<int(__stdcall*)(int*)>(GetProcAddress(m, "cuDeviceGetCount")) : nullptr;
     auto attribute = m ? reinterpret_cast<int(__stdcall*)(int*, int, int)>(GetProcAddress(m, "cuDeviceGetAttribute")) : nullptr;
     int n = 0;
@@ -158,6 +158,13 @@ bool fp8_card() {
     }
     return known != 0;
 }
+// MB free on the card before an engine is made: its peak at 1920x1080 with the CUDA context (597 on the FP8 path, measured; the FP16
+// path still takes about 1.2 GB), and what the game needs to go on. One made on a full card pushes the game's own memory out.
+int needed(uint32_t w, uint32_t h) {
+    const double size = (std::max)(1.0, double(w) * h / (1920.0 * 1080.0));
+    return fp8_card() ? int(400 + 400 * size) : int(450 + 800 * size);
+}
+uint32_t last_w = 0, last_h = 0;   // of the picture an engine was last wanted for
 bool did_not_fit(ID3D12Device* d) {
     const int left = diag::room(d);
     return left >= 0 && left < 200 && fp8_card();
@@ -344,7 +351,7 @@ void before_shown(ID3D12CommandQueue* queue, ID3D12Resource* picture, Standing s
         now_status.skipped++;
         if (GetTickCount64() < look_again) return;
         look_again = GetTickCount64() + 5000;
-        if (diag::room(device.Get()) < NEEDED) return;
+        if (diag::room(device.Get()) < needed(last_w, last_h)) return;
         diag::event("room on the card again (%d MB): the engine is made anew", diag::room(device.Get()));
         now_status.state = Status::WAITING;
         return;
@@ -381,9 +388,11 @@ void before_shown(ID3D12CommandQueue* queue, ID3D12Resource* picture, Standing s
         if (!device && FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) { fail("the queue gives no device%s", ""); return; }
         // Before the first engine too: one made on a full card pushes the game's own memory out, and the game stays slow after it is gone.
         const int left = diag::room(device.Get());
-        if (left >= 0 && left < NEEDED) {
-            logfile::line("network: not made: %d MB free on the card, %d needed", left, NEEDED);
-            diag::event("the network is not made: %d MB free on the card, %d needed", left, NEEDED);
+        const int need = needed(w, h);
+        last_w = w; last_h = h;
+        if (left >= 0 && left < need) {
+            logfile::line("network: not made: %d MB free on the card, %d needed", left, need);
+            diag::event("the network is not made: %d MB free on the card, %d needed", left, need);
             strcpy_s(now_status.why, "the card's memory is full. Lower the DLSS mode or the textures");
             now_status.state = Status::NO_ROOM;
             look_again = GetTickCount64() + 5000;

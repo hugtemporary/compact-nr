@@ -495,7 +495,7 @@ and no permutation of the K axis anywhere: a state has one form, and an epilogue
 - `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE` and `NR_STATS` act on the old kernels only: set `NR_V2=0` with them.
   `NR_GENERIC` turns the new kernels off by itself; with `NR_DW_GENERIC`, `NR_FUSED32` or `NR_INT8_32` the global
   kernels still run (add `NR_V2=0` for the old path).
-- Engine memory on the FP16 path: 980 MiB after round v2 (968 before), plus the 14 MB of the bands at 1080p.
+- Engine memory at 1080p: FP16 path 1006 MB; FP8 498 (`lean_path`; 1162 with `NR_LEAN=0`; note 2026-12-27).
 
 ### Registers, shared memory and CTAs per SM on Turing
 

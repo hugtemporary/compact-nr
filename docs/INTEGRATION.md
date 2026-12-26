@@ -308,7 +308,7 @@ On machine A at 1920×1080 with engines of 2026-12-22 and 2026-12-23; conditions
 - **The network's time in game**: 7.72 to 7.76 ms on the card, 7.96 to 8.16 ms for the pass (the engine of today: §I20).
 - **What it costs the game**: where the card limits the frame rate (the island road), 36.3 fps without the pass and 27.1
   with it: 9.5 ms a frame for 8.2 ms of network. Where the processor limits it the runs do not separate the two.
-- **Card memory**: the pass and its engine take about 1 GB more (6.4 to 7.4 GB of 8).
+- **Card memory**: the pass and its engine take 0.6 GB (FP8; 1 before 2026-12-27).
 - **Frame generation** 2x through Streamline ran beside the pass on the morning of 2026-12-22, generated frames made from
   the network's picture; in later scripted runs it generated nothing, pass on or off (`presented_per_real = 1.00`), cause
   not found. §I20 has a run in which it generated.
@@ -684,7 +684,7 @@ host's own code count.
 
 **Stands aside**: a frame without new vectors (menus, loading, another upscaler than DLSS), a picture that is not 8-bit
 (HDR output), a texture whose state is not known, a full card (the panel says so; another engine is made when
-1.25 GB is free). Switched off for 5 s, the engine gives its memory back. A failure is final for the run, as is an engine that does not answer within 3 s.
+0.8 GB is free, FP16: 1.25). Switched off for 5 s, the engine gives its memory back. A failure, or no answer within 3 s, is final for the run.
 
 **Panel** (`panel.cpp`): F2, which the released host leaves free (it uses F5 to F11 and Ctrl+F12), or `key` in
 `mods\dlss5-loader.ini`. The switch, a split view, the intensity, style, local tone, structure and skin structure (§D55), by the

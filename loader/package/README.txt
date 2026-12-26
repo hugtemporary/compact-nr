@@ -40,7 +40,7 @@ WHAT HELPS US MOST
 KNOWN
   - With HDR output the network stands aside.
   - Menus and loading screens are left as they are.
-  - The network needs about 1 GB of card memory. When there is no room the panel says NOT RUNNING. Switching the network
+  - The network needs about 0.6 GB of card memory (RTX 40 and 50; 1.1 GB on an RTX 20 or 30). When there is no room the panel says NOT RUNNING. Switching the network
     off gives its memory back after five seconds.
   - After a change of the DLSS mode, restart the game: on an 8 GB card it fell to a few frames a second when DLSS was
     changed during play, with the network on or off, and ran normally on the same mode after a restart.
