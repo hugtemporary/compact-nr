@@ -18,9 +18,10 @@ result goes to the owning document and the ledger. Decisions: [DECISIONS.md](DEC
 
 It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test2`, for that host only. Left:
 
-- Reading the reports that testers send.
+- Reading testers' reports.
+- LarpMoreBetter 0.9.0: the network has not run there yet (ledger, 2026-12-27).
 - A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
-  (ledger, 2026-12-25). The user remembers the same without anything of ours: the host's. Not measured without the loader
+  (ledger, 2026-12-25). The user saw it without ours too: the host's. Not measured without the loader
   (`run.ps1 -NoMods`); the testers' notice says to restart.
 - Vectors from FSR and XeSS (`ffxDispatch`, `xessD3D12Execute`), for a host or a card without DLSS; HDR10 output.
 - One file: the loader linked into the network's DLL, so that a single one goes into `mods` (§D41, §D53).

@@ -389,11 +389,34 @@ void presented() {
     last_shown = n;
 }
 
+// What the driver has free on the card, in MB, all programs counted (-1: not known). Of several cards the emptiest.
+int free_on_card() {
+    struct Memory { unsigned long long total, free, used; };
+    static const HMODULE m = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const auto init = m ? reinterpret_cast<int (*)()>(GetProcAddress(m, "nvmlInit_v2")) : nullptr;
+    static const auto count = m ? reinterpret_cast<int (*)(unsigned*)>(GetProcAddress(m, "nvmlDeviceGetCount_v2")) : nullptr;
+    static const auto handle = m ? reinterpret_cast<int (*)(unsigned, void**)>(GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2")) : nullptr;
+    static const auto memory = m ? reinterpret_cast<int (*)(void*, Memory*)>(GetProcAddress(m, "nvmlDeviceGetMemoryInfo")) : nullptr;
+    static const bool ready = init && count && handle && memory && !init();
+    unsigned n = 0;
+    int best = -1;
+    if (!ready || count(&n)) return -1;
+    for (unsigned i = 0; i < n; ++i) {
+        void* card = nullptr;
+        Memory s = {};
+        if (!handle(i, &card) && !memory(card, &s)) best = (std::max)(best, int(s.free >> 20));
+    }
+    return best;
+}
+
+// The smaller of what Windows still grants this program and what is really free: with other programs on the card the first
+// said 2.4 GB where 600 MB were free (LarpMoreBetter 0.9.0).
 int room(ID3D12Device* device) {
     card(device);
     DXGI_QUERY_VIDEO_MEMORY_INFO m = {};
     if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m))) return -1;
-    return int((int64_t(m.Budget) - int64_t(m.CurrentUsage)) >> 20);
+    const int granted = int((int64_t(m.Budget) - int64_t(m.CurrentUsage)) >> 20), really = free_on_card();
+    return really >= 0 ? (std::min)(granted, really) : granted;
 }
 
 bool wants(const Frame& f) {

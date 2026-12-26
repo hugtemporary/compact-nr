@@ -59,6 +59,7 @@ unsigned kept_next = 0;
 uint32_t made_w = 0, made_h = 0, made_vw = 0, made_vh = 0;
 bool history = false, said_format = false, ever_vectors = false;
 uint64_t told = 0;
+const int NEEDED = 1250;         // MB: the engine takes about 1.2 GB with its working memory; made with 1040 free it filled the card
 ULONGLONG look_again = 0;        // NO_ROOM: when to look at the card's memory next
 ULONGLONG patience = 5000;       // and how long after the next engine that finds no room: longer each time
 Status now_status;
@@ -338,13 +339,12 @@ void before_shown(ID3D12CommandQueue* queue, ID3D12Resource* picture, Standing s
     }
     if (now_status.state == Status::OFF) now_status.state = bridge ? Status::RUNNING : Status::WAITING;
     if (now_status.state == Status::NO_ROOM) {
-        // The engine takes about 1.2 GB with its working memory; made with 1040 MB free it filled the card.
         history = false;
         newest = -1;
         now_status.skipped++;
         if (GetTickCount64() < look_again) return;
         look_again = GetTickCount64() + 5000;
-        if (diag::room(device.Get()) < 1250) return;
+        if (diag::room(device.Get()) < NEEDED) return;
         diag::event("room on the card again (%d MB): the engine is made anew", diag::room(device.Get()));
         now_status.state = Status::WAITING;
         return;
@@ -379,6 +379,16 @@ void before_shown(ID3D12CommandQueue* queue, ID3D12Resource* picture, Standing s
             waiting_for = 0;
         }
         if (!device && FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) { fail("the queue gives no device%s", ""); return; }
+        // Before the first engine too: one made on a full card pushes the game's own memory out, and the game stays slow after it is gone.
+        const int left = diag::room(device.Get());
+        if (left >= 0 && left < NEEDED) {
+            logfile::line("network: not made: %d MB free on the card, %d needed", left, NEEDED);
+            diag::event("the network is not made: %d MB free on the card, %d needed", left, NEEDED);
+            strcpy_s(now_status.why, "the card's memory is full. Lower the DLSS mode or the textures");
+            now_status.state = Status::NO_ROOM;
+            look_again = GetTickCount64() + 5000;
+            return;
+        }
         Want* want = new Want{device, w, h, vw, vh};
         now_status.state = Status::CREATING;
         if (HANDLE t = CreateThread(nullptr, 0, make, want, 0, nullptr)) CloseHandle(t); else { delete want; fail("no thread%s", ""); }
