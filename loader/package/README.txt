@@ -44,8 +44,9 @@ KNOWN
     off gives its memory back after five seconds.
   - After a change of the DLSS mode, restart the game: on an 8 GB card it fell to a few frames a second when DLSS was
     changed during play, with the network on or off, and ran normally on the same mode after a restart.
-  - On an RTX 30 the network takes a slower path: 15.5 ms a frame at 1920x1080 on an RTX 3060, in the card test. No RTX 30 or 40 has
-    run it in the game yet: your report is the first.
+  - On an RTX 30 the network takes a slower path: 15.5 ms a frame at 1920x1080 on an RTX 3060, in the card test, with
+    the engine of the test build before this one. This one is faster on our card and has run on no RTX 20, 30 or 40: your
+    report is the first.
 
 TEST YOUR CARD WITHOUT THE GAME
   The folder "card-test" times the network on your card with no game running (it does not need LarpMoreBetter): it checks

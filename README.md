@@ -51,7 +51,7 @@ LarpMoreBetter 0.8.1, and other hosts need a small adaptation ([docs/INTEGRATION
 ## What you need that is not in this repository
 
 No weights, no dataset, no game file and no NVIDIA binary is tracked. A built `nvngx_dlssnr.dll` **with the model
-inside** will be attached to this repository's releases, with the agreement of the model's author; none is up yet. To
+inside** is in the test package of this repository's releases (as `compact-nr.dll`), with the agreement of the model's author. To
 build and run from source you bring:
 
 | Needed for | What | Notes |
@@ -106,7 +106,7 @@ inside: no weights file to add (§N16).
 ## Into a game
 
 **LarpMoreBetter 0.8.1 as released**: the test package goes into its `mods` folder; its `README.txt` says
-the rest. No package is up yet; to build it: `loader\build.ps1`, then `loader\package.ps1`.
+the rest. It is in this repository's releases (pre-release `v0.2.0-test2`); to build it: `loader\build.ps1`, then `loader\package.ps1`.
 
 In other hosts the DLL goes where the host loads it; one built without the model needs `model_dwconv.fp16` and its
 calibration files beside it.

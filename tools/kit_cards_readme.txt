@@ -41,8 +41,9 @@ runs only the steps named. Everything is at 1920x1080, so that every card is com
 (--sizes 1280x720,2560x1440 adds other sizes, if you are curious). card.py never reads compact_nr.plan except in its runs named "tuned".
 
 Which path runs where: RTX 40 and 50 run FP8 with FP16 accumulation; RTX 20 and 30 run FP16, on the same weights.
-This one DLL holds the code of every generation and picks by itself. Its RTX 30 code has run on
-one card, an RTX 3060 (15.5 ms a frame, without the tuner); its RTX 20 and RTX 40 code on none: a failure there is exactly
+This one DLL holds the code of every generation and picks by itself. This version has run on
+an RTX 5060 Laptop GPU only. The one before it also ran on an RTX 3060 (15.5 ms a frame, without the tuner). Its
+RTX 20, 30 and 40 code is new since then and has run on no such card: a failure there is exactly
 what the file should show.
 
 The runs of card.py ("always": every card; "fp16": a card on the FP16 path; "ask": only when named with --runs):

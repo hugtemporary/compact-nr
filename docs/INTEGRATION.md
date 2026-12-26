@@ -661,6 +661,8 @@ from inside the engine the engine is leaked, not released. The engine's own expo
 
 DECISIONS §D50, §D52. Sources in `loader/`; `loader\build.ps1` builds, `loader\package.ps1 -Version <v>` makes the
 testers' zip with the notice `loader/package/README.txt`.
+**A DLL to publish is built from a neutral path** (`subst`; `TEMP` on it, not in the repository): the GPU images hold the
+sources' paths, compressed. Check with `cuobjdump -xelf all`, `-xptx all`.
 
 **Install** (LarpMoreBetter 0.8.1 as released): `dlss5-loader.dll` and `compact-nr.dll` (the one file with the
 model, §I19, under its own name; `nvngx_dlssnr.dll` is taken too) into `<LarpMoreBetter>\mods`, whose DLLs that host loads. No signature is checked or bypassed, no

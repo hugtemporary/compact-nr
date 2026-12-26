@@ -16,7 +16,7 @@ result goes to the owning document and the ledger. Decisions: [DECISIONS.md](DEC
 
 ## The loader (INTEGRATION §I20, DECISIONS §D50, §D52)
 
-It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test1`, for that host only. Left:
+It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test2`, for that host only. Left:
 
 - Reading the reports that testers send.
 - A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
@@ -66,4 +66,3 @@ command list), both for a host that makes the NGX calls itself; the loader has n
   has no recorded hashes for the merged weights.
 - INT8 on the V2 path: error 6.8e-5, at most −4.7 ms on machine A (computed); an exception to R3 (`reports/round5/scout.md`).
 - For the author: 2:4 sparse weights, FP4 in the global blocks (same report).
-- Round 5 in a game and a release.
