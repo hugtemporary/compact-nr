@@ -308,7 +308,7 @@ On machine A at 1920×1080 with engines of 2026-12-22 and 2026-12-23; conditions
 - **The network's time in game**: 7.72 to 7.76 ms on the card, 7.96 to 8.16 ms for the pass (the engine of today: §I20).
 - **What it costs the game**: where the card limits the frame rate (the island road), 36.3 fps without the pass and 27.1
   with it: 9.5 ms a frame for 8.2 ms of network. Where the processor limits it the runs do not separate the two.
-- **Card memory**: the pass and its engine take 0.6 GB (FP8; 1 before 2026-12-27).
+- **Card memory**: 0.5 GB (FP8), 0.6 (FP16), NATIVE §N13.
 - **Frame generation** 2x through Streamline ran beside the pass on the morning of 2026-12-22, generated frames made from
   the network's picture; in later scripted runs it generated nothing, pass on or off (`presented_per_real = 1.00`), cause
   not found. §I20 has a run in which it generated.
@@ -664,7 +664,7 @@ testers' zip with the notice `loader/package/README.txt`.
 **A DLL to publish is built from a neutral path** (`subst`; `TEMP` on it, not in the repository): the GPU images hold the
 sources' paths, compressed. Check with `cuobjdump -xelf all`, `-xptx all`.
 
-**Install** (LarpMoreBetter 0.8.1 as released): `dlss5-loader.dll` and `compact-nr.dll` (the one file with the
+**Install** (LarpMoreBetter 0.9.0; 0.8.1 until 2026-12-26): `dlss5-loader.dll` and `compact-nr.dll` (the one file with the
 model, §I19, under its own name; `nvngx_dlssnr.dll` is taken too) into `<LarpMoreBetter>\mods`, whose DLLs that host loads. No signature is checked or bypassed, no
 registry value and no file of the host is touched.
 
@@ -684,7 +684,7 @@ host's own code count.
 
 **Stands aside**: a frame without new vectors (menus, loading, another upscaler than DLSS), a picture that is not 8-bit
 (HDR output), a texture whose state is not known, a full card (the panel says so; another engine is made when
-0.8 GB is free, FP16: 1.25). Switched off for 5 s, the engine gives its memory back. A failure, or no answer within 3 s, is final for the run.
+0.7 GB is free, FP16 0.8). Switched off for 5 s, the engine gives its memory back. A failure, or no answer within 3 s, is final for the run.
 
 **Panel** (`panel.cpp`): F2, which the released host leaves free (it uses F5 to F11 and Ctrl+F12), or `key` in
 `mods\dlss5-loader.ini`. The switch, a split view, the intensity, style, local tone, structure and skin structure (§D55), by the

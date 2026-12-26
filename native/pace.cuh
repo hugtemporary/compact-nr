@@ -15,24 +15,39 @@
 
 namespace nrpace {
 // Device memory kept between engines: best fit, neighbours joined again, blocks of 64 MiB and more asked from the driver.
+// Also the arena of one engine (EngineResources::arena): smaller blocks, 512 bytes apart, with `tail` bytes that nothing is given
+// (kernels read a little past the end of a buffer) and in the driver's own steps of 2 MiB.
 class Pool {
 public:
+    explicit Pool(size_t block = size_t(64) << 20, size_t unit = 4096, size_t tail = 0) : block_(block), unit_(unit), tail_(tail) {}
+    size_t room() {
+        std::lock_guard<std::mutex> lock(guard_);
+        size_t sum = 0;
+        for (const auto& f : free_) sum += f.second.size;
+        return sum;
+    }
+    bool fits(size_t bytes) {   // without asking the driver
+        std::lock_guard<std::mutex> lock(guard_);
+        bytes = round(bytes);
+        return std::any_of(free_.begin(), free_.end(), [&](const auto& f) { return f.second.size >= bytes; });
+    }
     ~Pool() { for (void* p : chunks_) cudaFree(p); }
     template<class F> void* take(size_t bytes, F&& before_the_driver) {
         std::lock_guard<std::mutex> lock(guard_);
-        bytes = (std::max<size_t>(bytes, 1) + 4095) & ~size_t(4095);
+        bytes = round(bytes);
         auto best = free_.end();
         for (auto it = free_.begin(); it != free_.end(); ++it)
             if (it->second.size >= bytes && (best == free_.end() || it->second.size < best->second.size)) best = it;
         if (best == free_.end()) {
             before_the_driver();
             void* chunk = nullptr;
-            const size_t size = std::max(bytes, size_t(64) << 20);
+            size_t size = std::max(bytes + tail_, block_);
+            if (tail_) size = (size + (size_t(2) << 20) - 1) & ~((size_t(2) << 20) - 1);
             const cudaError_t made = cudaMalloc(&chunk, size);
-            if (made != cudaSuccess) throw std::runtime_error(std::string("allocate device memory for a second engine: ") + cudaGetErrorString(made));
+            if (made != cudaSuccess) throw std::runtime_error(std::string("allocate device memory: ") + cudaGetErrorString(made));
             chunks_.push_back(chunk);
             total_ += size;
-            best = free_.emplace(static_cast<char*>(chunk), Block{size, chunks_.size()}).first;
+            best = free_.emplace(static_cast<char*>(chunk), Block{size - tail_, chunks_.size()}).first;
         }
         char* const at = best->first;
         const Block block = best->second;
@@ -70,6 +85,8 @@ public:
     }
 private:
     struct Block { size_t size; size_t chunk; };
+    size_t round(size_t bytes) const { return (std::max<size_t>(bytes, 1) + unit_ - 1) & ~(unit_ - 1); }
+    const size_t block_, unit_, tail_;
     std::mutex guard_;
     std::map<char*, Block> free_, used_;
     std::vector<void*> chunks_;

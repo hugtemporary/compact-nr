@@ -24,7 +24,7 @@ Developed and measured on one machine, a laptop with an RTX 5060 (8 GB); testers
 - **Picture**: on the model's exact weights the FP16 path equals the PyTorch model within one 8-bit code. The DLL of
   the releases runs one set of weights rounded for FP8 on every card; an automatic gate checks it against the exact
   model on sequences captured in a game, and it passes on the FP8 path.
-- **In a game**: a small loader brings the DLL into the released LarpMoreBetter 0.8.1 with no change to it, with a panel of
+- **In a game**: a small loader brings the DLL into the released LarpMoreBetter 0.9.0 with no change to it, with a panel of
   its own (F2: intensity, style, local tone, structure, skin structure) and a log a tester can send. It has also run in a host that loads it itself.
 - **Not there yet**: the RTX 20 and 30 path is above the target, no RTX 40 has run it, no RTX 20 or 30 has run it in a game, and
   nothing runs on AMD.
@@ -46,7 +46,7 @@ The working list is [docs/TODO.md](docs/TODO.md).
 
 A game that asks NVIDIA's own loader for the feature will not take this DLL: that loader only accepts files signed by
 NVIDIA. The DLL runs where the host program loads it itself, or where `loader/` brings it in from outside: today that is
-LarpMoreBetter 0.8.1, and other hosts need a small adaptation ([docs/INTEGRATION.md](docs/INTEGRATION.md) §I20).
+LarpMoreBetter 0.9.0, and other hosts need a small adaptation ([docs/INTEGRATION.md](docs/INTEGRATION.md) §I20).
 
 ## What you need that is not in this repository
 
@@ -105,7 +105,7 @@ inside: no weights file to add (§N16).
 
 ## Into a game
 
-**LarpMoreBetter 0.8.1 as released**: the test package goes into its `mods` folder; its `README.txt` says
+**LarpMoreBetter 0.9.0 as released**: the test package goes into its `mods` folder; its `README.txt` says
 the rest. It is in this repository's releases (pre-release `v0.2.0-test2`); to build it: `loader\build.ps1`, then `loader\package.ps1`.
 
 In other hosts the DLL goes where the host loads it; one built without the model needs `model_dwconv.fp16` and its

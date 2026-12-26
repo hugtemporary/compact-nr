@@ -213,13 +213,11 @@ still holds, each with the section or report that has the measurement:
   loaded. Compare settings with `tools/bench/ab.py` (`dll@VAR=value`), never by changing a variable in a process that
   already holds the DLL (round 2).
 - **A plain `cudaMemcpy` from pageable memory may return before the data has arrived**, and the engine's non-blocking
-  stream does not wait for it. All weight uploads go through `upload()`, which waits; the test tools had the same
-  fault per frame (`docs/quality-gate.md`; round v2, round 4).
-- **Timings on the development laptop drift with temperature and power**: the same graph took 8.85 ms back to back
-  and 7.62 ms with a 4 ms pause (round 4). Only interleaved runs of one session compare, and paced ones repeat (CONVENTIONS §C4).
-- **Any single submission that keeps the card busy for more than about 0.6 ms loses 0.17 ms once** (round 3; cause unknown).
-  The captured chain pays it; the graph in bands shows no sign of it (round 5, read from the spread of paced frames).
-  `NR_NODES` is corrected for it; per-stage numbers older than round 3 read too high.
+  stream does not wait for it. All weight uploads go through `upload()`, which waits.
+- **Timings on the development laptop drift with temperature and power**: one graph took 8.85 ms back to back,
+  7.62 with a 4 ms pause. Only interleaved runs of one session compare (CONVENTIONS §C4).
+- **A submission that keeps the card busy for more than about 0.6 ms loses 0.17 ms once** (cause unknown).
+ The captured chain pays it; the graph in bands shows no sign of it (round 5). `NR_NODES` is corrected for it.
 - **On Windows a full card does not refuse memory**: the driver keeps what does not fit in system memory and the
   frame takes 36 to 250 ms with the right picture. The log has a `WARNING` line for it (§N17).
 - **A value that follows `nr_set_params` cannot be a launch argument in the captured graph**: it is read from the
@@ -484,18 +482,18 @@ and no permutation of the K axis anywhere: a state has one form, and an epilogue
   log print them.
 - **Bands.** The FP16 graph runs in bands of rows through `flow.cuh` as V1's does (§N15): `NR_V2_FLOW` (default 6;
   0: the captured chain), `NR_V2_FLOW_ROWS` (80), `NR_V2_FLOW_FIRST` (0.3). The global stage stays whole kernels. The
-  log at 1080p: "66 kernels, 23 of them in up to 6 bands of rows: 171 launches". 14 MB more card memory at 1080p:
-  every level has its own stretch of the windows' scratch buffer `pair16_scratch_` and its own region of the value
-  field. The window kernels of 64 to 512 channels and the global stage, 43 of the 66 kernels, are still a chain.
+  log at 1080p: "66 kernels, 23 of them in up to 6 bands of rows: 171 launches". Every level has its own stretch of the
+  windows' scratch buffer and of the value field. The global stage, 43 of the 66 kernels, is still a chain.
 - **Bit identity.** `NR_V2_EDGE` and `NR_V2_FLOW` give the same bytes in every state. `NR_V2=0` is the FP16 path of
   before round v2, which differs within one code. `NR_MID16=7` and `NR_V2_ONEPASS=0` are **not** the default
   picture (6 of 6 frames differ; both are valid roundings within a code of PyTorch).
 - `NR_V2_EDGE` is 0 at half resolution and without the one-pass kernels. With `NR_ONEPASS_POOL=0` the level-0 state
   stays in natural order and the 64-channel window kernel pools it itself.
-- `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE` and `NR_STATS` act on the old kernels only: set `NR_V2=0` with them.
-  `NR_GENERIC` turns the new kernels off by itself; with `NR_DW_GENERIC`, `NR_FUSED32` or `NR_INT8_32` the global
-  kernels still run (add `NR_V2=0` for the old path).
-- Engine memory at 1080p: FP16 path 1006 MB; FP8 498 (`lean_path`; 1162 with `NR_LEAN=0`; note 2026-12-27).
+- `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE`, `NR_STATS` act on the old kernels only: set `NR_V2=0` with them, and with `NR_DW_GENERIC`,
+  `NR_FUSED32` or `NR_INT8_32`, which leave the global kernels on. `NR_GENERIC` turns the new kernels off by itself.
+- **Card memory at 1080p: FP8 346 MB, FP16 498**, the CUDA context 91 more (`lean_path`, `lean_path16`); with a switch that asks for other
+  kernels 1162 and 1006 (logged). Buffers that never live at the same time share memory: a kernel that uses another one has to be entered in
+  `allocate_shared` or `allocate_shared16`, then `verify8`, `verify16`. (Note 2026-12-27.)
 
 ### Registers, shared memory and CTAs per SM on Turing
 
@@ -682,13 +680,13 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
 - Machine A, joined engine, 2026-12-26 (`docs/reports/round5/tune-run.md`), same bytes. 1080p: V1 and `m16n8k16` have no setting that passes the rule; SM75 on A gains 0.13 ms with
   `NR_V2_ROWS=8`, `NR_V2_ROWS_CTAS=1`. 1280×720: `m16n8k16` gains 0.11 ms with `NR_V2_ROWS=12`. **No plan ships**: machine A runs V1.
 - **The DLL tunes itself** (DECISIONS §D45, step 2): a prototype, off (`NR_SELFTUNE=1`, `ngx/src/selftune.h`). A second engine beside the running one
-  (1.16 GB more at 1080p) is checked and timed on one frame in eight. Two pictures come late at each creation; never run beside a game (`docs/reports/round5/selftune.md`).
+  (0.4 GB more at 1080p on FP8) is checked and timed on one frame in eight. Two pictures come late at each creation; never run in a game (`reports/round5/selftune.md`).
 
 ### Options, all off by default in the development builds
 
 - **`NR_RESOLUTION=half`** (`halfres.cuh`; read at creation): the network on half the width and height, between `half_features` (the mean of 2×2
   pixels) and `half_compose` (the head enlarged bilinearly); history, warp and blend at the picture's size. V1 2.85 to 2.90 ms at 1080p, FP16 `m16n8k16`
-  4.7 to 4.8 (2026-12-24); 526 MiB less card memory. **Gate: FAIL by the synthetic set, WORSE elsewhere**, 35 to 36 dB from the full-resolution picture. Not
+  4.7 to 4.8 (2026-12-24). **Gate: FAIL by the synthetic set, WORSE elsewhere**, 35 to 36 dB from the full-resolution picture. Not
   below 640×360. The log: "63 kernels, 16 of them in up to 6 bands of rows". A hidden option, with no setting in a host and no rung in
   the chain (DECISIONS §D44); `verify16` has not been run at half resolution.
 - **`NR_FALLBACK=1`** (`fallback.cuh`; `2`: each path also at half resolution): creation falls from the card's best
@@ -891,6 +889,8 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 |---|---|
 | `NR_PROFILE=n` | Per-stage profile at creation (§N5) |
 | `NR_NODES=1`, `NR_NODES=2`, `NR_NODES_ONLY=text` | Time of every graph node; nodes stamped inside the frame; only the nodes whose kernel name contains the text are timed. `NR_NODES_REPEAT=n`: timed launches per chain (5). The state buffers hold garbage afterwards |
+| `NR_MEM_INFO=1` | Every allocation, and the kernels that use it |
+| `NR_LEAN=0`, `NR_G16_BYTES=0` | The memory of every path; global matrices as halves on FP16 (+96 MB, −0.1 ms) |
 | `NR_GDIAG=<mask>` | Diagnostics of the global stage built from the captured graph (`gdiag.cuh` lists the bits; `NR_GDIAG_REPEAT`) |
 | `NR_VARIANTS=<list>`, `NR_VARIANTS_MODE` (`apply`, `bench`, `frame`), `_CYCLES`, `_MS` | Other machine code for single kernels, timed alone or inside the chain (`tools/bench/variants.py`; no picture may be taken from `bench`) |
 | `NR_V2_FIXED=0` **P** | The general 32-channel kernels in the FP16 frame instead of those with the launch fixed at compile time; same picture |

@@ -158,11 +158,12 @@ bool fp8_card() {
     }
     return known != 0;
 }
-// MB free on the card before an engine is made: its peak at 1920x1080 with the CUDA context (597 on the FP8 path, measured; the FP16
-// path still takes about 1.2 GB), and what the game needs to go on. One made on a full card pushes the game's own memory out.
+// MB free on the card before an engine is made: what it takes at most while it is made, with the CUDA context and the shared pictures
+// (measured at 1920x1080 and 2560x1440: 490 and 650 on the FP8 path, 625 and 910 on the FP16 one), and 200 for the game to go on. One made on a
+// full card pushes the game's own memory out.
 int needed(uint32_t w, uint32_t h) {
     const double size = (std::max)(1.0, double(w) * h / (1920.0 * 1080.0));
-    return fp8_card() ? int(400 + 400 * size) : int(450 + 800 * size);
+    return fp8_card() ? int(450 + 230 * size) : int(460 + 360 * size);
 }
 uint32_t last_w = 0, last_h = 0;   // of the picture an engine was last wanted for
 bool did_not_fit(ID3D12Device* d) {
@@ -281,12 +282,19 @@ void take_vectors(ID3D12GraphicsCommandList* list, const Vectors& v) {
     const D3D12_RESOURCE_DESC d = v.texture->GetDesc();
     if (d.Format != DXGI_FORMAT_R16G16_FLOAT && d.Format != DXGI_FORMAT_R32G32_FLOAT) return;
     const uint64_t passed = ours ? ours->GetCompletedValue() : 0;
-    // Any copy that no list holds and the card is done with, in turn.
+    // Any copy that no list holds and the card is done with, in turn: first one whose texture is right, so that only as many are made as
+    // frames are under way, then an empty one, and one of another size last: the card may still be copying into that.
+    auto rank = [&](const Kept& c) {
+        if (!c.texture) return 1;
+        const D3D12_RESOURCE_DESC has = c.texture->GetDesc();
+        return has.Width == d.Width && has.Height == d.Height && has.Format == d.Format ? 0 : 2;
+    };
     Kept* k = nullptr;
-    for (unsigned i = 0; i < VECTORS && !k; ++i) {
-        const unsigned at = (kept_next + i) % VECTORS;
-        if (int(at) != newest && !kept[at].list && kept[at].used <= passed) { k = &kept[at]; kept_next = at + 1; }
-    }
+    for (int wanted = 0; wanted < 3 && !k; ++wanted)
+        for (unsigned i = 0; i < VECTORS && !k; ++i) {
+            const unsigned at = (kept_next + i) % VECTORS;
+            if (int(at) != newest && !kept[at].list && kept[at].used <= passed && rank(kept[at]) == wanted) { k = &kept[at]; kept_next = at + 1; }
+        }
     if (!k) { k = &kept[kept_next++ % VECTORS]; if (k->used > passed) return; }   // a list never submitted: its copy is taken over
     if (int(k - kept) == newest) newest = -1;
     if (k->texture) {

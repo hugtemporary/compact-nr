@@ -1,16 +1,18 @@
 DLSS 5 loader with Compact Neural Rendering - TEST BUILD @VERSION@
 ==================================================================
 
-FOR LARPMOREBETTER 0.8.1 ONLY. It is made for that program and tested in nothing else: not a mod for games in general, and
-not a replacement for the nvngx_dlssnr.dll of a game.
+FOR LARPMOREBETTER 0.9.0 ("MOONSHOT"). It is made for that program and tested in nothing else: not a mod for games in
+general, and not a replacement for the nvngx_dlssnr.dll of a game. The builds before this one were for 0.8.1; this one has
+not been tried there.
 
 A small neural network that re-renders the game's finished picture, before the interface is drawn over it. It runs in the
-released LarpMoreBetter 0.8.1 without changing any of its files, and writes a log that helps us improve it.
+released LarpMoreBetter 0.9.0 without changing any of its files, and writes a log that helps us improve it.
 
-Needs: LarpMoreBetter 0.8.1, an NVIDIA RTX card (20, 30, 40 or 50), DLSS on in the game (its motion vectors are used), HDR output off.
+Needs: LarpMoreBetter 0.9.0, an NVIDIA RTX card (20, 30, 40 or 50), DLSS or DLSS Ray Reconstruction on in the game (its motion vectors
+are used), HDR output off.
 
 INSTALL
-  1. Open the folder "mods" in your LarpMoreBetter folder (beside "bin"; make it if it is not there).
+  1. Open the folder "mods" in your LarpMoreBetter folder (beside larp.exe; make it if it is not there).
   2. Copy into it the two files of this package's "mods" folder:
          dlss5-loader.dll    the mod: brings the network into the game, the panel, the logs
          compact-nr.dll      the network, with its model inside
@@ -40,8 +42,9 @@ WHAT HELPS US MOST
 KNOWN
   - With HDR output the network stands aside.
   - Menus and loading screens are left as they are.
-  - The network needs about 0.6 GB of card memory (RTX 40 and 50; 1.1 GB on an RTX 20 or 30). When there is no room the panel says NOT RUNNING. Switching the network
-    off gives its memory back after five seconds.
+  - The network takes about 0.5 GB of card memory at 1920x1080 on an RTX 40 or 50, 0.6 GB on an RTX 20 or 30: less than half of before. It
+    starts when about 0.7 GB (0.8) is free. When there is no room the panel says NOT RUNNING and the network starts by itself later, when there is.
+    Switching the network off gives its memory back after five seconds.
   - After a change of the DLSS mode, restart the game: on an 8 GB card it fell to a few frames a second when DLSS was
     changed during play, with the network on or off, and ran normally on the same mode after a restart.
   - On an RTX 30 the network takes a slower path: 15.5 ms a frame at 1920x1080 on an RTX 3060, in the card test, with

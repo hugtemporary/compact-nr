@@ -168,12 +168,12 @@ double middle(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
+// Only choices that keep the engine's small memory layout (native/engine.cu, lean_path): another takes twice the memory and more.
 const char* const fp8_candidates[] = {
-    "NR_FLOW=5", "NR_FLOW=4", "NR_FLOW=8", "NR_FLOW=0", "NR_FLOW_DUO=2:100:0", "NR_FLOW_DUO=1:100:0", "NR_LEVEL=0", "NR_LEVEL=12",
-    "NR_DWB=1", "NR_DWB=2", "NR_ONEPASS_BAND=56", "NR_ONEPASS_BAND=96", "NR_GLOBAL_TEAMS=0", "NR_GLOBAL_JOBS=0", "NR_DUO=0", "NR_EDGE=3"};
+    "NR_FLOW=5", "NR_FLOW=4", "NR_FLOW=8", "NR_FLOW=0", "NR_FLOW_DUO=2:100:0", "NR_FLOW_DUO=1:100:0", "NR_ONEPASS_BAND=56", "NR_ONEPASS_BAND=96", "NR_GLOBAL_TEAMS=0", "NR_GLOBAL_JOBS=0", "NR_EDGE=3"};
 const char* const fp16_candidates[] = {
     "NR_V2_FLOW=4", "NR_V2_FLOW=8", "NR_V2_FLOW=0", "NR_G16_CUT=0:2:0:2", "NR_G16_ORDER=0", "NR_G16_JOBS=0", "NR_V2_BAND=48", "NR_V2_BAND=64",
-    "NR_V2_BAND=96", "NR_V2_PLACE=0", "NR_V2_PLACE=1", "NR_V2_PLACE=2", "NR_V2_ROWS=8", "NR_V2_ROWS=12", "NR_MID16=15", "NR_G16_ATT=1:1"};
+    "NR_V2_BAND=96", "NR_V2_PLACE=0", "NR_V2_PLACE=1", "NR_V2_PLACE=2", "NR_G16_ATT=1:1"};
 
 }  // namespace
 
@@ -546,7 +546,7 @@ void SelfTune::search() {
     static const uint64_t wait = uint64_t(std::max(1.0f, env_float(L"NR_SELFTUNE_WAIT", 300.0f)));
     while (frames_ < wait) if (!sleep(50)) return;
     if (api_->tune_start(bridge_)) { nrlog("self-tuning: %s: off", api_->error()); return; }
-    engine_bytes_ = uint64_t(1250.0 * double(width_) * height_ / (1920.0 * 1080.0)) << 20;
+    engine_bytes_ = uint64_t(300.0 + 500.0 * double(width_) * height_ / (1920.0 * 1080.0)) << 20;   // measured in a pool: 405 MB at 1080p on FP8; FP16 takes more
 
     std::vector<std::string> plans;
     if (!stale_.empty()) plans.push_back(stale_);

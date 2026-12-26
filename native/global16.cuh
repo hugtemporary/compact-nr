@@ -12,6 +12,8 @@
 // - Weights, "B-FM16": per block of 32 output columns, per k step of 16: [lane][column tile n = 0..3][b0 b1]
 //   = 32 bytes per lane, 1024 contiguous bytes per warp and step. b0: k 16s + 2j, 2j + 1 of column
 //   32 block + 8n + g; b1: the same eight k further (lane = 4g + j).
+//   Or half of that, "B-FM8" (E4M3 weights on one power-of-two grid, DECISIONS D49): [lane][column tile n], one word
+//   for b0 and b1, expanded in registers to the same FP16 bits (global16_expand): 512 bytes per warp and step.
 // - Activations and the residual state, "A-FM16": [k step of 16][row tile of 16 tokens][lane][16 bytes] = the
 //   four registers of the A fragment (a0: row g, k 16s + 2j..; a1: row g + 8; a2, a3: k + 8). In FP16 the
 //   accumulators of two neighbouring column tiles ARE that fragment (no conversion, no permutation of K), so an
@@ -39,6 +41,7 @@ struct Global16 {
     int tokens;               // natural
     int column_major;         // launch order of a plain grid (global_dense_h)
     int more;                 // JOBS: jobs a warp runs one after the other beyond its first (NR_G16_ROUNDS)
+    unsigned scale;           // BYTES: two halves, what global16_expand multiplies by
 };
 
 // FP16 weights [N][K] -> B-FM16. One thread per word (two halves).
@@ -51,6 +54,35 @@ __global__ void global16_weights(const Half* input, Half* output, int count, int
     int g = lane / 4, j = lane % 4;
     put_word(output + 2 * static_cast<size_t>(i),
              word(input + static_cast<size_t>(32 * block + 8 * n + g) * k + 16 * s + 8 * e + 2 * j));
+}
+
+// E4M3 codes [N][K], natural order -> B-FM8. The four codes of a word sit where the expansion needs the fewest
+// instructions: b0's two as sign at 15 and 31, magnitude at 7..13 and 23..29, b1's two in the bits between:
+// sign at 14 and 30, magnitude at 0..6 and 16..22. One thread per word.
+__global__ void global16_weights_e4(const Byte* input, unsigned* output, int count, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int per_block = 8 * k;                      // words per block of 32 columns: (k / 16) steps * 128
+    int block = i / per_block, r = i % per_block;
+    int s = r / 128, lane = (r % 128) / 4, n = r % 4;
+    int g = lane / 4, j = lane % 4;
+    const Byte* row = input + static_cast<size_t>(32 * block + 8 * n + g) * k + 16 * s + 2 * j;
+    auto near = [](unsigned c) { return (c & 0x80u) << 8 | (c & 0x7fu) << 7; };
+    auto far = [](unsigned c) { return (c & 0x80u) << 7 | (c & 0x7fu); };
+    output[i] = near(row[0]) | near(row[1]) << 16 | far(row[8]) | far(row[9]) << 16;
+}
+
+// A word of B-FM8 -> b0, b1. An E4M3 magnitude at a half's bits 7..13 reads as its value times 2^-8, zero and
+// subnormals included; one multiply by a power of two gives the weight, the same bits as from the FP16 file.
+__device__ __forceinline__ void global16_expand(unsigned w, __half2 scale, unsigned& b0, unsigned& b1) {
+    b0 = bits(__hmul2(h2(w & 0xbf80bf80u), scale));
+    b1 = bits(__hmul2(h2((w << 7 & 0x3f803f80u) | (w << 1 & 0x80008000u)), scale));
+}
+__device__ __forceinline__ void global16_expand(const uint4& w, __half2 scale, uint4 (&b)[2]) {
+    global16_expand(w.x, scale, b[0].x, b[0].y);
+    global16_expand(w.y, scale, b[0].z, b[0].w);
+    global16_expand(w.z, scale, b[1].x, b[1].y);
+    global16_expand(w.w, scale, b[1].z, b[1].w);
 }
 
 // The three conversions below run one thread per (k step, row tile, g): the 16 halves of the step of rows g and
@@ -244,10 +276,11 @@ __device__ __forceinline__ void global16_finish(unsigned (&d)[4][2], int group, 
 // memory), and a member runs p.more + 1 jobs one after the other: job (round, CTA, member) is
 // jobs[(round * gridDim.x + CTA) * team + member]. Which CTA does which job changes no bit of the result: a job's
 // sums do not depend on its neighbours. A kernel of its own, so that the JOBS kernel keeps its registers.
+// BYTES: w is B-FM8, expanded just before a step's MMAs: what waits a step in registers is half as large.
 template<int MT, int P> constexpr int global16_kept = P == 2 ? (MT + 1) / 2 : MT;
 template<int MT, int P, int NB = 1> constexpr int global16_bytes = P > 1 ? P * NB * global16_kept<MT, P> * 1024 : 0;
 
-template<int MT, int P, int MODE, int NB, bool JOBS, bool TEAMS>
+template<int MT, int P, int MODE, int NB, bool JOBS, bool TEAMS, bool BYTES>
 __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) {
     extern __shared__ alignas(16) unsigned global16_shared[];   // P > 1: [member][warp][column block][row tile][8][lane]
     const int member = TEAMS ? threadIdx.x / (32 * P) : 0;
@@ -272,9 +305,10 @@ __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, in
         m0 = job.tile0;
         valid = job.count;
     }
-    const char* bp = reinterpret_cast<const char*>(w) + (static_cast<size_t>(group0) * S + first) * 1024 + 32 * lane;
+    constexpr int CELL = BYTES ? 512 : 1024;   // weight bytes of a warp and step
+    const char* bp = reinterpret_cast<const char*>(w) + (static_cast<size_t>(group0) * S + first) * CELL + CELL / 32 * lane;
     const char* ap = reinterpret_cast<const char*>(a) + (static_cast<size_t>(first) * tiles + m0) * 512 + 16 * lane;
-    const size_t bstride = static_cast<size_t>(S) * 1024;   // from one column block to the next
+    const size_t bstride = static_cast<size_t>(S) * CELL;   // from one column block to the next
     unsigned acc[NB][MT][4][2];
     #pragma unroll
     for (int c = 0; c < NB; ++c) {
@@ -290,7 +324,7 @@ __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, in
     #pragma unroll
     for (int c = 0; c < NB; ++c) {
         b[c][0] = ldq(bp + c * bstride);
-        b[c][1] = ldq(bp + c * bstride + 16);
+        if constexpr (!BYTES) b[c][1] = ldq(bp + c * bstride + 16);
     }
     #pragma unroll
     for (int m = 0; m < MT; ++m) x[m] = ldq(ap + 512 * (m < valid ? m : 0));
@@ -299,8 +333,9 @@ __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, in
         uint4 nb[NB][2], y[MT];
         #pragma unroll
         for (int c = 0; c < NB; ++c) {
-            nb[c][0] = ldq(bp + c * bstride + 1024 * ahead);
-            nb[c][1] = ldq(bp + c * bstride + 1024 * ahead + 16);
+            nb[c][0] = ldq(bp + c * bstride + CELL * ahead);
+            if constexpr (!BYTES) nb[c][1] = ldq(bp + c * bstride + CELL * ahead + 16);
+            else global16_expand(uint4(b[c][0]), h2(p.scale), b[c]);
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) y[m] = ldq(ap + ahead * astride + 512 * (m < valid ? m : 0));
@@ -316,7 +351,7 @@ __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, in
         #pragma unroll
         for (int c = 0; c < NB; ++c) {
             b[c][0] = nb[c][0];
-            b[c][1] = nb[c][1];
+            if constexpr (!BYTES) b[c][1] = nb[c][1];
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) x[m] = y[m];
@@ -380,10 +415,10 @@ __device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, in
     }
 }
 // r5/tune-var: the kernel, and the instantiations with a register limit of their own in the sm_120 image (regs.cuh).
-template<int MT, int P, int MODE, int NB = 1, bool JOBS = false, bool TEAMS = false>
-__global__ void global_dense_h(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<MT, P, MODE, NB, JOBS, TEAMS>(a, tiles, K, N, w, p, jobs); }
-template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 0, 1, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 0, 1, false, false>(a, tiles, K, N, w, p, jobs); }
-template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 2, 1, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 2, 1, false, false>(a, tiles, K, N, w, p, jobs); }
+template<int MT, int P, int MODE, int NB = 1, bool JOBS = false, bool TEAMS = false, bool BYTES = false>
+__global__ void global_dense_h(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<MT, P, MODE, NB, JOBS, TEAMS, BYTES>(a, tiles, K, N, w, p, jobs); }
+template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 0, 1, false, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 0, 1, false, false, false>(a, tiles, K, N, w, p, jobs); }
+template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 2, 1, false, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 2, 1, false, false, false>(a, tiles, K, N, w, p, jobs); }
 
 // Global attention of one head, FP16 operands in the layouts above; each warp owns MT query tiles.
 // A step is 16 keys (one row tile of K and V): four mma16 give the scores of 16 queries against them, the weight

@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..23c091f 100644
+index 25f8092..a5468a7 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5169 @@
+@@ -1,591 +1,5504 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -845,6 +845,7 @@ index 25f8092..23c091f 100644
 +#include <filesystem>
 +#include <fstream>
 +#include <memory>
++#include <optional>
 +#include <limits>
 +#include <stdexcept>
 +#include <string>
@@ -964,21 +965,57 @@ index 25f8092..23c091f 100644
 +        if (blas) cublasDestroy(blas);
 +#endif
 +        for (auto& entry : textures) cudaDestroyTextureObject(entry.object);
-+        for (void* ptr : memory) if (!pool || !pool->give(ptr)) { nrpace::rest(); cudaFree(ptr); }
++        for (void* ptr : memory) if (!(pool && pool->give(ptr)) && !(arena && arena->give(ptr)) && !(passing && passing->give(ptr))) { nrpace::rest(); cudaFree(ptr); }
 +        if (stream) cudaStreamDestroy(stream);
 +        ptx.unload();   // nr-dropin's kernels (ptx.cuh): after the graphs that hold their functions
++        // The arenas' blocks one at a time, each at a quiet moment, as the single allocations of before.
++        for (auto* from : {arena.get(), passing.get()}) while (void* block = from ? from->pop() : nullptr) { nrpace::rest(); cudaFree(block); }
 +    }
 +
-+    void release(void* ptr) { if (!pool || !pool->give(ptr)) cudaFree(ptr); }   // r5/selftune
++    void release(void* ptr) { if (!(pool && pool->give(ptr)) && !(arena && arena->give(ptr)) && !(passing && passing->give(ptr))) cudaFree(ptr); }   // r5/selftune
++    // One engine makes some 460 allocations and the driver rounds each: 70 MB. With an arena they are cut from a few blocks, 512 bytes
++    // apart (texture alignment). Null: one driver call each, as before (NR_LEAN=0); a second engine keeps to its pool.
++    std::unique_ptr<nrpace::Pool> arena;
++    // Forms of the weights that only the packing of others reads (Passing): an arena of their own, which can go as a whole (drop_passing).
++    std::unique_ptr<nrpace::Pool> passing;
++    int passing_depth = 0;
++    std::vector<void*> passed;
++    struct Passing {   // while one lives, allocate() takes from there
++        EngineResources& r;
++        explicit Passing(EngineResources& r) : r(r) { ++r.passing_depth; }
++        ~Passing() { --r.passing_depth; }
++        Passing(const Passing&) = delete;
++    };
++    void open_arena() {
++        if (pool || arena) return;
++        arena = std::make_unique<nrpace::Pool>(size_t(16) << 20, 512, 4096);
++        passing = std::make_unique<nrpace::Pool>(size_t(8) << 20, 512, 4096);
++    }
++    void drop_passing() {   // the card must be done with them
++        for (void* ptr : passed) {
++            memory.erase(std::remove(memory.begin(), memory.end(), ptr), memory.end());
++            blocks.erase(std::remove_if(blocks.begin(), blocks.end(), [&](const Block& b) { return b.at == ptr; }), blocks.end());
++            release(ptr);
++        }
++        passed.clear();
++        passing.reset();
++    }
 +    std::shared_ptr<nrpace::Pool> pool = nrpace::current().pool;                // r5/selftune: null but for nr_create_like
-+    template<class T> T* allocate(size_t count) {
++    struct Block { void* at; size_t bytes; int line; };
++    std::vector<Block> blocks;   // what is allocated and by which line, for NR_MEM_INFO (nodes.cuh)
++    // `apart`: a block that is given back before the first frame (the weights as loaded), so not from the arena, which would keep its room.
++    template<class T> T* allocate(size_t count, int line = __builtin_LINE(), bool apart = false) {
 +        T* ptr = nullptr;
 +        // NR_FAIL_AT=memory (options.cuh): this allocation asks for more than any card has, so that the driver itself says no.
 +        if (fail_allocation && ++allocations == fail_allocation) count = (size_t(1) << 42) / sizeof(T);
 +        if (pool) ptr = static_cast<T*>(pool->take(count * sizeof(T), nrpace::step));   // r5/selftune
++        else if (passing && passing_depth && !apart) ptr = static_cast<T*>(passing->take(count * sizeof(T), nrpace::step));
++        else if (arena && !apart) ptr = static_cast<T*>(arena->take(count * sizeof(T), nrpace::step));
 +        else check(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)), "allocate device memory");
 +        try {
 +            memory.push_back(ptr);
++            blocks.push_back({ptr, count * sizeof(T), line});
++            if (passing_depth && !apart) passed.push_back(ptr);
 +        } catch (...) {
 +            release(ptr);
 +            throw;
@@ -986,9 +1023,41 @@ index 25f8092..23c091f 100644
 +        return ptr;
 +    }
 +
++    // Buffers that take turns. `live`: the parts of the frame (one bit each) between a buffer's first write and its last read; two that
++    // have no part in common may lie on the same bytes. Parts are only separate where a kernel launched whole lies between them.
++    // ALL parts: the contents outlive the frame, or are read across it.
++    struct Field { void** at; size_t bytes; unsigned live; int line; };
++    void place(std::vector<Field> fields, unsigned all) {
++        constexpr size_t unit = 4096;
++        for (auto& f : fields) f.bytes = (std::max<size_t>(f.bytes, 1) + unit - 1) / unit * unit;
++        std::stable_sort(fields.begin(), fields.end(), [&](const Field& a, const Field& b) { return a.bytes > b.bytes; });
++        size_t total = 0;
++        std::vector<std::pair<size_t, const Field*>> placed;
++        for (Field& f : fields) {
++            // A buffer that shares nothing goes where the weights left room, if it fits; in a pool, always by itself, as room there is in pieces.
++            if (f.live == all && (pool || (arena && arena->fits(f.bytes)))) { *f.at = allocate<unsigned char>(f.bytes, f.line); continue; }
++            // The lowest place: the start, or the end of one it must not touch.
++            size_t best = ~size_t(0);
++            auto free_at = [&](size_t at) {
++                for (auto& p : placed) if ((p.second->live & f.live) && at < p.first + p.second->bytes && p.first < at + f.bytes) return false;
++                return true;
++            };
++            if (free_at(0)) best = 0;
++            for (auto& p : placed) if (const size_t end = p.first + p.second->bytes; end < best && free_at(end)) best = end;
++            placed.push_back({best, &f});
++            total = std::max(total, best + f.bytes);
++        }
++        auto* base = allocate<unsigned char>(total, 0);
++        blocks.pop_back();   // NR_MEM_INFO: the buffers instead of the block that holds them
++        for (auto& p : placed) {
++            *p.second->at = base + p.first;
++            blocks.push_back({base + p.first, p.second->bytes, p.second->line});
++        }
++    }
++
 +    // A linear texture over [data, data + bytes), texels of `words` 32-bit words (edges32.cuh, duo32.cuh), made once per address and format.
 +    cudaTextureObject_t texture(const void* data, size_t bytes, int words = 4) {
-+        for (auto& entry : textures) if (entry.data == data && entry.words == words) return entry.object;
++        for (auto& entry : textures) if (entry.data == data && entry.words == words && entry.bytes == bytes) return entry.object;
 +        cudaResourceDesc resource{};
 +        resource.resType = cudaResourceTypeLinear;
 +        resource.res.linear.devPtr = const_cast<void*>(data);
@@ -1004,7 +1073,7 @@ index 25f8092..23c091f 100644
 +        const cudaError_t made = cudaCreateTextureObject(&object, &resource, &description, nullptr);
 +        check(cudaThreadExchangeStreamCaptureMode(&mode), "restore the capture mode");
 +        check(made, "create texture");
-+        textures.push_back({data, words, object});
++        textures.push_back({data, words, bytes, object});
 +        return object;
 +    }
 +
@@ -1016,7 +1085,7 @@ index 25f8092..23c091f 100644
 +    cublasHandle_t blas = nullptr;
 +    ptx::Modules ptx;   // nr-dropin's PTX kernels, loaded at creation for the stages NR_PTX names (ptx.cuh)
 +    std::vector<void*> memory;
-+    struct LinearTexture { const void* data; int words; cudaTextureObject_t object; };
++    struct LinearTexture { const void* data; int words; size_t bytes; cudaTextureObject_t object; };
 +    std::vector<LinearTexture> textures;
 +};
 +
@@ -1047,6 +1116,7 @@ index 25f8092..23c091f 100644
 +    Int8Matrix iexpand{}, icontract{}, iqkv{}, iproject{};
 +    // Global blocks on the FP16 path: the same weights in the B-FM16 order of global16.cuh.
 +    const Half *hexpand = nullptr, *hcontract = nullptr, *hqkv = nullptr, *hproject = nullptr;
++    unsigned hscale[4] = {};   // not 0: that matrix (expand, contract, QKV, project) is E4M3 bytes, B-FM8, with this factor
 +    // NR_PTX bit 4 (ptx.cuh): the block's matrices as nr-dropin's kernels read them, natural order (m16n8k16) or its
 +    // fragment order (m16n8k8): ptx_prepare_level.
 +    const Half *xexpand = nullptr, *xcontract = nullptr, *xqkv = nullptr, *xvalue = nullptr, *xproject = nullptr;
@@ -1213,6 +1283,7 @@ index 25f8092..23c091f 100644
 +        // Forced failures for the tests of the fallback chain (options.cuh, NR_FAIL_AT): only in engines made by the chain.
 +        fail_here("load");
 +        if (choice.hooks && choice.rung < fail_at("memory")) resources_.fail_allocation = 40;
++        global_bytes_ = global_bytes_path(props.major * 10 + props.minor, choice.fp16);
 +        load(weights);
 +        // V1 (KERNELS §K2): FP8 E4M3 on SM89 and newer, for the DWConv model (its 32-channel blocks have FP8
 +        // kernels; the attention model's do not). NR_FP16=1 keeps the FP16 path on the same card.
@@ -1222,6 +1293,7 @@ index 25f8092..23c091f 100644
 +               !(fp16 && std::strcmp(fp16, "1") == 0) && !choice.fp16;
 +#endif
 +        (void)fp16;
++        if (const char* v = std::getenv("NR_LEAN"); !(v && std::atoi(v) == 0)) resources_.open_arena();
 +        // Calibrated weights (tools/qcal/gptq.py, NATIVE N11): FP16 tensors that replace the model's as the source
 +        // of the E4M3 packing on the FP8 path, rounded for the measured inputs of each layer, with the term counts
 +        // they were made for. Read from NR_QCAL, or from "<weights>.qcal" when that file exists. NR_QCAL=0: not
@@ -1474,6 +1546,7 @@ index 25f8092..23c091f 100644
 +        if (const char* one = std::getenv("NR_RS_ONE")) rs_one_ = std::atoi(one);
 +        load_narrow(weights);   // r5/narrow: NR_NARROW, or "<weights>.narrow" (narrow_file.cuh)
 +        prepare_layers();
++        release_natural();
 +        if (!fp8_ && !narrow_file_.empty()) prepare_narrow16();   // r5/h32: before prepare_resample, the down linear of level 0 is replaced
 +        prepare_resample();
 +        if (fp8_) prepare_narrow();   // r5/narrow
@@ -1481,8 +1554,14 @@ index 25f8092..23c091f 100644
 +        release_calibrated();
 +        if (fp8_ && !has_dwconv_) throw std::runtime_error("FP8 path needs the DWConv model");
 +        lean_ = lean_path();
-+        if (lean_) release_raw();
-+        allocate();
++        if (lean_) {
++            release_raw();   // waits for the card
++            resources_.drop_passing();
++            if (fp8_) allocate_shared(); else allocate_shared16();
++        } else {
++            allocate();
++            nrlog::line("memory: that of every path, two to three times the default's: a switch, a plan or the model asks for kernels the small layout does not cover");
++        }
 +        warm();
 +    }
 +
@@ -1763,6 +1842,7 @@ index 25f8092..23c091f 100644
 +        struct TensorRecord { std::string name; size_t offset, count; float peak; };
 +        std::vector<TensorRecord> records;
 +        std::vector<uint16_t> host;
++        const bool codes = global_bytes_ == 2 || (global_bytes_ == 1 && !bilinear_);   // 1: on this card a bilinear model runs the FP8 path
 +        const auto data_start = file.tellg();
 +        file.seekg(0, std::ios::end);
 +        const auto data_size = file.tellg() - data_start;
@@ -1787,6 +1867,7 @@ index 25f8092..23c091f 100644
 +            // value at the scale 2^-exponent, for a tensor that lies on that grid. The FP16 value a byte stands for is
 +            // exact, so the weights are the same bits as from the FP16 file it was made of (DECISIONS D49).
 +            uint8_t form[2]{};
++            std::vector<uint8_t> bytes;
 +            if (packed) read(file, form, 2);
 +            if (form[0] == 1) {
 +                uint16_t table[256];
@@ -1794,7 +1875,7 @@ index 25f8092..23c091f 100644
 +                    const Half value = __float2half(std::ldexp(decode_e4m3(static_cast<Byte>(code)), -static_cast<int8_t>(form[1])));
 +                    std::memcpy(&table[code], &value, sizeof(value));
 +                }
-+                std::vector<uint8_t> bytes(field[1]);
++                bytes.resize(field[1]);
 +                read(file, bytes.data(), bytes.size());
 +                for (size_t at = 0; at < bytes.size(); ++at) host[offset + at] = table[bytes[at]];
 +            } else if (form[0] == 0) {
@@ -1825,29 +1906,49 @@ index 25f8092..23c091f 100644
 +                std::memcpy(&element, host.data() + at, sizeof(element));
 +                peak = std::max(peak, std::fabs(__half2float(element)));
 +            }
++            if (codes && global_matrix(name)) {
++                // As bytes if they give the same bits: then it never goes into the slab.
++                int exponent = static_cast<int8_t>(form[1]);
++                if (form[0] == 1 ? 8 - exponent >= -24 && 8 - exponent <= 15 : e4m3_grid(host.data() + offset, field[1], peak, bytes, exponent)) {
++                    global_codes_[name] = {std::move(bytes), exponent};
++                    host.resize(offset);
++                    offset = in_codes;
++                }
++            }
 +            records.push_back({std::move(name), offset, field[1], peak});
 +        }
 +        if (file.peek() != std::ifstream::traits_type::eof()) throw std::runtime_error("unexpected model data");
-+        Half* base = resources_.allocate<Half>(host.size());
-+        check(upload(base, host.data(), host.size() * sizeof(Half)), "upload weight slab");
++        // The matrices lie in two slabs: those of the global blocks, which the FP16 path reorders in place and runs from, and the
++        // others, which every packed path reads only while it packs them (release_raw). Each tensor on 256 bytes.
++        std::vector<Half*> where(records.size());
++        auto slab_of = [](const TensorRecord& r) { return r.count <= small_tensor || r.offset == in_codes ? -1 : r.name.rfind("bottleneck", 0) == 0 ? 0 : 1; };   // -1: small, or kept as codes (global_weights)
++        for (int slab = 0; slab < 2; ++slab) {
++            size_t values = 0;
++            for (const auto& record : records) if (slab_of(record) == slab) values += (record.count + 127) & ~size_t(127);
++            Half* at = raw_slabs_[slab] = values ? resources_.allocate<Half>(values, __builtin_LINE(), true) : nullptr;
++            for (size_t i = 0; i < records.size(); ++i) {
++                const auto& record = records[i];
++                if (slab_of(record) != slab) continue;
++                check(upload(at, host.data() + record.offset, record.count * sizeof(Half)), "upload weight slab");
++                where[i] = at;
++                at += (record.count + 127) & ~size_t(127);
++            }
++        }
 +        // The small tensors (gains, temperatures) lie in a slab of their own: they are all that the packed paths read of the model's
-+        // FP16 values once the matrices are packed, so that the large slab can go (release_raw).
++        // FP16 values once the matrices are packed, so that the large slabs can go (release_raw).
 +        size_t small = 0;
 +        for (const auto& record : records) if (record.count <= small_tensor) small += (record.count + 127) & ~size_t(127);
 +        std::vector<uint16_t> kept(small);
 +        Half* const near_base = resources_.allocate<Half>(std::max<size_t>(small, 1));
-+        std::vector<Half*> where(records.size());
 +        small = 0;
 +        for (size_t i = 0; i < records.size(); ++i) {
 +            const auto& record = records[i];
-+            where[i] = base + record.offset;
 +            if (record.count > small_tensor) continue;
 +            std::memcpy(kept.data() + small, host.data() + record.offset, record.count * sizeof(uint16_t));
 +            where[i] = near_base + small;
 +            small += (record.count + 127) & ~size_t(127);
 +        }
 +        if (small) check(upload(near_base, kept.data(), small * sizeof(Half)), "upload the small tensors");
-+        raw_slab_ = base;
 +        for (auto& gain : gains_) for (size_t i = 0; i < records.size(); ++i) if (records[i].offset == gain.offset) gain.device = where[i];
 +        for (size_t i = 0; i < records.size(); ++i) {
 +            const auto& record = records[i];
@@ -1892,6 +1993,81 @@ index 25f8092..23c091f 100644
 +            }
 +            check(cudaGetLastError(), "round-trip global weights");
 +        }
++    }
++
++    // ---- The global blocks' matrices as E4M3 bytes on the FP16 path (global16.cuh, B-FM8) --------------------------
++    // 0: as halves. 2: as bytes, whatever the model. 1: as bytes if the model is not bilinear, else the FP8 path runs. Known before the
++    // weights are read, so that these matrices (192 MB as halves) never lie on the card as halves. NR_G16_BYTES=0: halves.
++    static int global_bytes_path(int sm, bool fp16) {
++        auto is = [](const char* name, const char* value) { const char* v = std::getenv(name); return v && std::strcmp(v, value) == 0; };
++        const char* lean = std::getenv("NR_LEAN");
++        if (is("NR_G16_BYTES", "0") || (lean && std::atoi(lean) == 0) || is("NR_G16", "0") || is("NR_GENERIC", "1") || is("NR_STATS", "1") ||
++            v2_off() || ptx_requested() || std::getenv("NR_Q_GLOBAL")) return 0;
++#if defined(NR_G16_PROBE)
++        return 0;
++#elif defined(NR_SM75_ONLY)
++        return 2;
++#else
++        return sm < 89 || fp16 || is("NR_FP16", "1") || is("NR_DW_GENERIC", "1") || is("NR_DW32_OLD", "1") ? 2 : 1;
++#endif
++    }
++    static bool global_matrix(const std::string& name) {
++        return name.rfind("bottleneck.", 0) == 0 && (name.find(".ffn.expand.") != std::string::npos || name.find(".ffn.contract.") != std::string::npos ||
++               name.find(".attn.qkv.") != std::string::npos || name.find(".attn.project.") != std::string::npos);
++    }
++    // The codes of FP16 values that all are E4M3 numbers times one 2^-exponent (the rule of tools/qcal/merge.py). False: they are not.
++    static bool e4m3_grid(const uint16_t* values, size_t count, float peak, std::vector<uint8_t>& codes, int& exponent) {
++        if (!(peak > 0) || !std::isfinite(peak)) return false;
++        const int first = 4 - static_cast<int>(std::floor(std::log2(peak)));
++        std::vector<int16_t> code_of(65536);
++        codes.resize(count);
++        for (int step : {0, 1, -1, 2, -2}) {
++            exponent = first + step;
++            if (8 - exponent < -24 || 8 - exponent > 15) continue;   // the kernel's factor 2^(8 - exponent) is a half
++            std::fill(code_of.begin(), code_of.end(), int16_t(-1));
++            for (int code = 255; code >= 0; --code) {
++                if ((code & 0x7F) == 0x7F) continue;
++                const float value = std::ldexp(decode_e4m3(static_cast<Byte>(code)), -exponent);
++                const Half half = __float2half(value);
++                uint16_t word;
++                std::memcpy(&word, &half, sizeof(word));
++                if (__half2float(half) == value) code_of[word] = static_cast<int16_t>(code);
++            }
++            size_t at = 0;
++            for (; at < count && code_of[values[at]] >= 0; ++at) codes[at] = static_cast<uint8_t>(code_of[values[at]]);
++            if (at == count) return true;
++        }
++        codes.clear();
++        return false;
++    }
++    // A matrix of the global blocks in the order of its kernel: B-FM8 when load() kept its codes (one block for all of them), else B-FM16.
++    const Half* global_weights(const std::string& name, const Half* source, int n, int k, unsigned& scale) {
++        auto at = global_codes_.find(name);
++        if (at == global_codes_.end()) return g16_order(source, n, k, true);
++        const size_t count = size_t(n) * k;
++        if (at->second.codes.size() != count) throw std::runtime_error("invalid model tensor: " + name);
++        if (!global_block_) {
++            size_t total = 0, largest = 0;
++            for (const auto& entry : global_codes_) { total += entry.second.codes.size(); largest = std::max(largest, entry.second.codes.size()); }
++            global_block_ = resources_.allocate<Byte>(total);
++            EngineResources::Passing passing(resources_);
++            global_natural_ = resources_.allocate<Byte>(largest);
++        }
++        check(cudaStreamSynchronize(stream()), "wait for the matrix before");   // its kernel reads global_natural_
++        check(upload(global_natural_, at->second.codes.data(), count), "upload E4M3 weights");
++        Byte* data = global_block_ + global_used_;
++        global16_weights_e4<<<blocks(static_cast<int>(count / 4)), threads, 0, stream()>>>(global_natural_, reinterpret_cast<unsigned*>(data), static_cast<int>(count / 4), k);
++        check(cudaGetLastError(), "reorder E4M3 weights");
++        global_used_ += count;
++        const __half2 factor = __float2half2_rn(std::ldexp(1.f, 8 - at->second.exponent));
++        std::memcpy(&scale, &factor, sizeof(scale));
++        std::vector<uint8_t>().swap(at->second.codes);
++        return reinterpret_cast<const Half*>(data);
++    }
++    void release_natural() {   // the buffer itself goes with drop_passing
++        if (g16_) nrlog::line("global blocks: %zu of their 32 matrices as E4M3 bytes, the others as FP16", global_codes_.size());
++        global_codes_.clear();
++        global_natural_ = nullptr;
 +    }
 +
 +    struct CalibrationHeader {
@@ -1943,7 +2119,7 @@ index 25f8092..23c091f 100644
 +        if (header.rs_terms >= 0) rs_terms_ = header.rs_terms;
 +        if (header.reserved > 0) rs_one_ = header.reserved;
 +        if (host.empty()) return;
-+        Half* base = resources_.allocate<Half>(host.size());
++        Half* base = resources_.allocate<Half>(host.size(), __builtin_LINE(), true);
 +        calibrated_slab_ = base;
 +        check(upload(base, host.data(), host.size() * sizeof(Half)), "upload calibrated weights");
 +        for (auto& record : records) calibrated_[record.name] = base + record.offset;
@@ -1961,11 +2137,12 @@ index 25f8092..23c091f 100644
 +        calibrated_.clear();
 +    }
 +
-+    // The FP8 path as it runs with no switch set: what its kernels read and write is known (allocate), and everything else can be left
-+    // out. Any other choice keeps the memory of every path. NR_LEAN=0: this one too.
++    // The FP8 or the FP16 path as it runs with no switch set: what its kernels read and write is known (allocate), and everything else
++    // can be left out. Any other choice keeps the memory of every path. NR_LEAN=0: this one too.
 +    bool lean_path() const {
 +        if (const char* v = std::getenv("NR_LEAN"); v && std::atoi(v) == 0) return false;
 +        for (const char* name : {"NR_STATS", "NR_Q_STATE", "NR_Q_VALUE", "NR_WINDOW_BENCH", "NR_V2_BENCH", "NR_VARIANTS", "NR_GDIAG"}) if (std::getenv(name)) return false;
++        if (!fp8_) return lean_path16();
 +        auto one = [](const Layer& layer) { return layer.terms32 == 111 && layer.one.table; };
 +        bool blocks32 = one(first_) && one(last_) && first_.one.lift_table && last_.one.head_table;
 +        for (int i = 0; i < 2; ++i) blocks32 = blocks32 && one(enc_[0][i]) && one(dec_[0][i]);
@@ -1974,16 +2151,34 @@ index 25f8092..23c091f 100644
 +        return fp8_ && has_dwconv_ && bilinear_ && blocks32 && pairs && !half_ && !stats_ && !narrow_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
 +            pair_ == 63 && level_ == 8 && dwb_ == 3 && mid_ && window_mode_ == 1 && !window_skip_ && fp8_min_ == 32 && !fused32_ && !int8_32_ && !rs_old_ && duo_ && (edge_ & 6) == 6 &&
 +            onepass_ && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !onepass_compose_ && onepass_skip8_ &&
++            rs_terms_ >= levels && !rs_one_ &&   // one term in a resampling linear: other kernels, which read forms that Passing gives back
 +            global_e4_ && global_fm_ && global_folded() && !global_skip_ && calibration_out_.empty();
 +    }
-+    // The model's FP16 matrices (213 MB) are only read while they are packed.
++    // The same for the FP16 path, m16n8k16 and m16n8k8: the one-pass kernels with their 16-byte feature field and the compose inside
++    // `last`, window_pair16 and dw16 with every fold, the global blocks and the linears around them on global16.cuh.
++    bool lean_path16() const {
++        bool blocks = first_.one16.lift_table && composed16();
++        for (int i = 0; i < 2; ++i) blocks = blocks && enc_[0][i].one16.table && dec_[0][i].one16.table;
++        for (int l = 1; l < levels; ++l) blocks = blocks && can_pair16(enc_[l]) && can_pair16(dec_[l]) && udown_[l - 1] && uup_[l - 1];
++        const bool near_padding = geometry_.padded_width - 1 <= 2 * (geometry_.width - 1) && geometry_.padded_height - 1 <= 2 * (geometry_.height - 1);   // features_h16 (pipeline)
++        return has_dwconv_ && bilinear_ && blocks && near_padding && !half_ && !stats_ && !narrow_on_ && !narrow16_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
++            onepass16_ && edge16_ == 3 && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !rs_old_ && !fused32_ && !int8_32_ &&
++            mid16_ == 31 && !rows16_ && !pair16_stop_ && g16_ && g16_fold_ && g16_down_[levels - 1] && g16_up_[levels - 1] && !global_skip_ && calibration_out_.empty();
++    }
++    // What only the packing read: the matrices of the model (213 MB; the FP16 path runs its global blocks from the first slab, unless they are bytes).
 +    void release_raw() {
-+        if (!raw_slab_) return;
 +        check(cudaStreamSynchronize(stream()), "synchronize before releasing the FP16 weights");
++        std::vector<void*> done{raw_slabs_[1]};
++        if (fp8_) done.push_back(raw_slabs_[0]);
 +        auto& memory = resources_.memory;
-+        memory.erase(std::remove(memory.begin(), memory.end(), static_cast<void*>(raw_slab_)), memory.end());
-+        resources_.release(raw_slab_);
-+        raw_slab_ = nullptr;
++        auto& blocks = resources_.blocks;
++        for (void* at : done) {
++            if (!at) continue;
++            memory.erase(std::remove(memory.begin(), memory.end(), at), memory.end());
++            blocks.erase(std::remove_if(blocks.begin(), blocks.end(), [at](const auto& b) { return b.at == at; }), blocks.end());
++            resources_.release(at);
++        }
++        g16_scratch_ = nullptr;   // in the memory of drop_passing
 +    }
 +
 +    // Source of a tensor's E4M3 packing: its calibrated form when the file has one (load_calibrated).
@@ -2011,6 +2206,7 @@ index 25f8092..23c091f 100644
 +    }
 +
 +    Half* grouped_weights(const std::string& prefix, int groups, int per_group) {
++        EngineResources::Passing passing(resources_);   // the source of the packed forms
 +        Half* dst = resources_.allocate<Half>(groups * per_group);
 +        for (int group = 0; group < groups; ++group) {
 +            const Half* source = weight(prefix + std::to_string(group), per_group);
@@ -2070,7 +2266,10 @@ index 25f8092..23c091f 100644
 +        int exponent = 0;
 +        if (largest > 0) exponent = 4 - static_cast<int>(std::floor(std::log2(largest)));
 +        exponent = std::min(std::max(exponent, -8), 14);
-+        if (global_fm_ && !global_scratch_) global_scratch_ = resources_.allocate<Byte>(size_t(4096) * 1024);
++        if (global_fm_ && !global_scratch_) {
++            EngineResources::Passing passing(resources_);
++            global_scratch_ = resources_.allocate<Byte>(size_t(4096) * 1024);
++        }
 +        auto* data = global_fm_ ? global_scratch_ : resources_.allocate<Byte>(size_t(n) * k);
 +        if (!global_calibration_.empty()) {
 +            // File layout: per block, per input (expand, contract, qkv, project): mean[k], then variance[k].
@@ -2153,7 +2352,10 @@ index 25f8092..23c091f 100644
 +        const Half* s_mid = groups > 1 ? calibrated_grouped(prefix + ".ffn.mid.weight", groups, split ? 64 * 256 : 32 * 128, out.mid) : nullptr;
 +        const Half* s_contract = calibrated(prefix + ".ffn.contract.weight", out.contract);
 +        const Half* s_project = calibrated(prefix + ".attn.project.weight", out.project);
++        // The orders of the kernels that the lean path does not run: read by the repacking alone there (lean_path, drop_passing).
++        using Passing = EngineResources::Passing;
 +        if (fp8_ && !global && c >= fp8_min_) {
++            Passing passing(resources_);
 +            out.qexpand = quantize(s_expand, size_t(wide) * c, c, peak(prefix + ".ffn.expand.weight"), false, out.terms);
 +            if (split) out.qgrouped = quantize(s_grouped, size_t(groups) * 256 * 64, 64,
 +                                               grouped_peak(prefix + ".ffn.expand_grouped.weight", groups), true, out.terms);
@@ -2166,6 +2368,7 @@ index 25f8092..23c091f 100644
 +        const bool own_window = !weights_.count(prefix + ".attn.dwconv.weight") && window_mode_ && out.terms == 1;
 +        const bool fm = fp8_ && mid_ && !global && c >= 64 && c >= fp8_min_ && !own_window;
 +        if (fm) {
++            Passing passing(resources_);
 +            out.fexpand = quantize(s_expand, size_t(wide) * c, c, peak(prefix + ".ffn.expand.weight"), false, out.terms, true);
 +            if (split) out.fgrouped = quantize(s_grouped, size_t(groups) * 256 * 64, 64,
 +                                               grouped_peak(prefix + ".ffn.expand_grouped.weight", groups), true, out.terms, true);
@@ -2183,7 +2386,7 @@ index 25f8092..23c091f 100644
 +            if (onepass16_ && c == 32) pack_block16(out);
 +            if (unit16) out.uvalue = repack16(out.value, size_t(c) * c, c);
 +            const Half* s_value = calibrated(prefix + ".attn.value.weight", out.value);
-+            if (fp8_ && c >= fp8_min_) out.qvalue = quantize(s_value, size_t(c) * c, c, peak(prefix + ".attn.value.weight"), false, out.terms);
++            if (Passing passing(resources_); fp8_ && c >= fp8_min_) out.qvalue = quantize(s_value, size_t(c) * c, c, peak(prefix + ".attn.value.weight"), false, out.terms);
 +            if (fp8_ && c == 32 && c >= fp8_min_ && onepass_) {
 +                // Every operand of onepass32_e4 is in fragment order: K permuted for all four matrices. Terms per
 +                // layer: measured, the second term of expand buys nothing (swarm/n32/REPORT.md).
@@ -2221,7 +2424,10 @@ index 25f8092..23c091f 100644
 +                out.one.taps = out.taps;
 +            }
 +            if (fm) {
-+                out.fvalue = quantize(s_value, size_t(c) * c, c, peak(prefix + ".attn.value.weight"), false, out.terms, true);
++                {
++                    Passing passing(resources_);
++                    out.fvalue = quantize(s_value, size_t(c) * c, c, peak(prefix + ".attn.value.weight"), false, out.terms, true);
++                }
 +                out.fproject = quantize(s_project, size_t(c) * c, c, peak(prefix + ".attn.project.weight"), false, out.terms, true);
 +            }
 +            if ((pair_ & 1) && fp8_ && c >= std::max(64, fp8_min_) && out.terms == 1) {
@@ -2237,7 +2443,7 @@ index 25f8092..23c091f 100644
 +            return out;
 +        }
 +        out.qkv = weight(prefix + ".attn.qkv.weight", 3 * c * c);
-+        if (fp8_ && !global && c >= fp8_min_) out.qqkv = quantize(calibrated(prefix + ".attn.qkv.weight", out.qkv), size_t(3) * c * c, c, peak(prefix + ".attn.qkv.weight"), false, out.terms);
++        if (Passing passing(resources_); fp8_ && !global && c >= fp8_min_) out.qqkv = quantize(calibrated(prefix + ".attn.qkv.weight", out.qkv), size_t(3) * c * c, c, peak(prefix + ".attn.qkv.weight"), false, out.terms);
 +        if (global && global_e4_) {
 +            // K axis in fragment order: every E4M3 activation of the global blocks is stored that way (global.cuh).
 +            const int block = std::atoi(prefix.c_str() + prefix.find('.') + 1);
@@ -2259,9 +2465,15 @@ index 25f8092..23c091f 100644
 +            // NR_PTX: the products that nr-dropin's kernels run keep the natural order they were loaded in (m16n8k16) or get
 +            // nr-dropin's fragment order, in place as well (m16n8k8): ptx_order.
 +            if (ptx_stage_ & 1) { ptx_order(out.expand, wide, c); ptx_order(out.contract, c, narrow); }
-+            else { out.hexpand = g16_order(out.expand, wide, c, true); out.hcontract = g16_order(out.contract, c, narrow, true); }
++            else {
++                out.hexpand = global_weights(prefix + ".ffn.expand.weight", out.expand, wide, c, out.hscale[0]);
++                out.hcontract = global_weights(prefix + ".ffn.contract.weight", out.contract, c, narrow, out.hscale[1]);
++            }
 +            if (ptx_stage_ & 2) { ptx_order(out.qkv, 3 * c, c); ptx_order(out.project, c, c); }
-+            else { out.hqkv = g16_order(out.qkv, 3 * c, c, true); out.hproject = g16_order(out.project, c, c, true); }
++            else {
++                out.hqkv = global_weights(prefix + ".attn.qkv.weight", out.qkv, 3 * c, c, out.hscale[2]);
++                out.hproject = global_weights(prefix + ".attn.project.weight", out.project, c, c, out.hscale[3]);
++            }
 +        }
 +        out.temperature = weight(prefix + ".attn.temperature", c / 32);
 +        out.bias = global ? nullptr : weight(prefix + ".attn.bias", (c / 32) * 64 * 64);
@@ -2434,6 +2646,7 @@ index 25f8092..23c091f 100644
 +            first[at] = encode_e4m3(target);
 +            second[at] = encode_e4m3((target - decode_e4m3(first[at])) * 16.f);
 +        }
++        EngineResources::Passing passing(resources_);   // reordered for the kernels in prepare_resample
 +        Byte* device = resources_.allocate<Byte>(2 * count);
 +        check(upload(device, first.data(), count), "upload E4M3 weights");
 +        check(upload(device + count, second.data(), count), "upload E4M3 weights");
@@ -2492,7 +2705,11 @@ index 25f8092..23c091f 100644
 +                    }
 +                    for (int x = 0; x < k; ++x) product[size_t(i) * k + x] = __float2half(static_cast<float>(row[x]));
 +                }
-+                Half* natural = resources_.allocate<Half>(product.size());
++                Half* natural;
++                {
++                    EngineResources::Passing passing(resources_);
++                    natural = resources_.allocate<Half>(product.size());
++                }
 +                Half* unit = resources_.allocate<Half>(product.size());
 +                // On the engine's stream, and completed before the repack: a plain cudaMemcpy from pageable memory may
 +                // return before the data has reached the device, and the legacy default stream does not order with
@@ -2534,6 +2751,8 @@ index 25f8092..23c091f 100644
 +                }
 +                auto fragment_major = [&](const QW& q, int n, int width) {
 +                    const int count = n * width;
++                    std::optional<EngineResources::Passing> passing;
++                    if (l != 2) passing.emplace(resources_);   // lean_path: dw_g at 256 channels alone reads this order
 +                    Byte* fm = resources_.allocate<Byte>(2 * size_t(count));
 +                    reorder_fm<<<blocks(count), threads, 0, stream()>>>(q.w, fm, count, width);
 +                    reorder_fm<<<blocks(count), threads, 0, stream()>>>(q.second, fm + count, count, width);
@@ -2563,36 +2782,33 @@ index 25f8092..23c091f 100644
 +
 +#include "narrow_host.cuh"   // r5/narrow: the .narrow file, its weights packed, launch_narrow
 +
++    // The memory of every path that a switch may choose. The two that run with none have lists of their own: allocate_shared, allocate_shared16.
 +    void allocate() {
-+        auto mem = [&](size_t n) { return resources_.allocate<Half>(n); };
++        auto mem = [&](size_t n, int line = __builtin_LINE()) { return resources_.allocate<Half>(n, line); };
 +        int padded_rows = geometry_.padded_width * geometry_.padded_height;
 +        int out_rows = picture_.width * picture_.height;   // history and warped field are the picture's, whatever the network works on
 +        int global_tokens = padded_rows / 4096;
 +        frame_ = resources_.allocate<FrameData>(1);
 +        conditioning_.residual_scale = &frame_->residual_scale;   // set per frame by enqueue (MODEL M4)
-+        if (!lean_) valid_ = resources_.allocate<uint8_t>(out_rows);
++        valid_ = resources_.allocate<uint8_t>(out_rows);
 +        // Four halves per pixel (resample.cuh); the separate passes of NR_RS_OLD=1 use three of them.
 +        history_ = mem(static_cast<size_t>(out_rows) * 4);
 +        warped_ = mem(static_cast<size_t>(out_rows) * 4);
-+        // lean_ (lean_path): the fields between the blocks are E4M3 bytes, not halves, and nothing runs the kernels of the other paths.
-+        // In bytes, P the padded pixels: the skip of `first` 32 P; the pooled field of the 64-channel level 4 P; the up fields of all
-+        // levels, which flow::separate puts side by side, 7.75 P; the value fields, side by side as well, 15 P.
-+        const size_t halves = lean_ ? 1 : 2, P = static_cast<size_t>(padded_rows);
-+        if (!lean_) input_ = mem(static_cast<size_t>(std::min(padded_rows, lift_rows)) * 16);
-+        full_ = mem(P * 16 * halves);
-+        if (!lean_) head_ = mem(static_cast<size_t>(padded_rows) * 4);
-+        pool_ = mem(lean_ ? P * 2 + 4096 : P * 32 / 4);
-+        up_bytes_ = lean_ ? P * 8 + 8192 : P * 8 * sizeof(Half);
++        input_ = mem(static_cast<size_t>(std::min(padded_rows, lift_rows)) * 16);
++        full_ = mem(static_cast<size_t>(padded_rows) * 32);
++        head_ = mem(static_cast<size_t>(padded_rows) * 4);
++        pool_ = mem(static_cast<size_t>(padded_rows) * 32 / 4);
++        up_bytes_ = static_cast<size_t>(padded_rows) * 8 * sizeof(Half);
 +        up_scratch_ = mem(up_bytes_ / sizeof(Half));
 +        for (int l = 0; l <= levels; ++l) {
 +            int c = 32 << l;
-+            states_[l] = mem(static_cast<size_t>(padded_rows >> (2 * (l + 1))) * c / (l >= 1 && l < levels ? 2 / halves : 1));
++            states_[l] = mem(static_cast<size_t>(padded_rows >> (2 * (l + 1))) * c);
 +        }
 +        // Full-field value buffer (also the window-ordered attention result of the fused 64+ path, which is
 +        // smaller) and the generic path's convolution buffer; the full-resolution 32-channel blocks are the largest.
-+        value_bytes_ = lean_ ? P * 16 : P * 32 * sizeof(Half);
++        value_bytes_ = static_cast<size_t>(padded_rows) * 32 * sizeof(Half);
 +        dw_a_ = mem(value_bytes_ / sizeof(Half));
-+        if (has_dwconv_ && !lean_) dw_b_ = mem(static_cast<size_t>(padded_rows) * 32);
++        if (has_dwconv_) dw_b_ = mem(static_cast<size_t>(padded_rows) * 32);
 +        if (fp8_ && onepass_) alt0_ = mem(static_cast<size_t>(padded_rows >> 2) * 32);
 +        if (first_.one.lift_table) features_ = mem(static_cast<size_t>(padded_rows) * 8);   // 16 bytes per pixel (features16.cuh)
 +        if (onepass16_) {
@@ -2678,7 +2894,6 @@ index 25f8092..23c091f 100644
 +        zeros_ = mem(1024);
 +        if (level_) prepare_levels();
 +        check(cudaMemsetAsync(zeros_, 0, 1024 * sizeof(Half), stream()), "clear zero row");
-+        if (lean_) return;   // what follows is for the paths on cuBLAS and nr-dropin's kernels
 +        size_t span = static_cast<size_t>(global_tokens) * 1024;
 +        size_t work = static_cast<size_t>(std::min(global_tokens, chunk_rows)) * 4096;
 +        int w = geometry_.padded_width, h = geometry_.padded_height;
@@ -2711,6 +2926,100 @@ index 25f8092..23c091f 100644
 +        }
 +        scores_ = mem(32ull * query_chunk * global_tokens);
 +        totals_ = mem(32 * query_chunk);
++    }
++
++    // The parts of a frame of the FP8 path (NR_MEM_INFO=1 lists the kernels). The kernels of DOWN, GLOBAL and UP are launched whole
++    // and each waits for everything in front of it (flow.cuh, OTHER), in the banded graph as in the captured chain.
++    enum Part : unsigned { FRONT = 1, DOWN = 2, GLOBAL = 4, UP = 8, BEHIND = 16, ALWAYS = 31 };   // DOWN, UP: level_e4 at 512 channels, into the global stage and out of it
++    // The memory of allocate() for lean_: the fields between the blocks are E4M3 bytes, and what never lives at the same time shares
++    // memory (EngineResources::place). P, the padded pixels: in bytes, all parts together 32 P above what lives throughout.
++    void allocate_shared() {
++        const size_t P = static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height, out = static_cast<size_t>(picture_.width) * picture_.height;
++        const int global_tokens = static_cast<int>(P / 4096);
++        frame_ = resources_.allocate<FrameData>(1);
++        conditioning_.residual_scale = &frame_->residual_scale;   // set per frame by enqueue (MODEL M4)
++        zeros_ = resources_.allocate<Half>(1024);
++        check(cudaMemsetAsync(zeros_, 0, 1024 * sizeof(Half), stream()), "clear zero row");
++        prepare_levels();   // its keys and values stay zero where no tile lies: memory of their own
++        global_padded_ = (global_tokens + 31) / 32 * 32;
++        const size_t padded = static_cast<size_t>(global_padded_);
++        for (Byte*& buffer : global_qkv_) {   // zero beyond the tokens for good (allocate): the same
++            buffer = resources_.allocate<Byte>((padded + 64) * 1024);
++            check(cudaMemsetAsync(buffer, 0, (padded + 64) * 1024, stream()), "clear global attention operands");
++        }
++        if (global_teams_on_) {
++            global_ticket_ = resources_.allocate<unsigned>(1);
++            check(cudaMemsetAsync(global_ticket_, 0, sizeof(unsigned), stream()), "clear the job counter");
++        }
++        std::vector<EngineResources::Field> fields;
++        auto field = [&](auto*& at, size_t bytes, unsigned live) { fields.push_back({reinterpret_cast<void**>(&at), bytes, live, __LINE__}); };
++        field(history_, out * 8, ALWAYS);
++        field(warped_, out * 8, ALWAYS);
++        field(full_, P * 32, ALWAYS);    // the skip of `first`
++        field(alt0_, P * 16, ALWAYS);    // the skip of the half-resolution blocks
++        for (int l = 1; l < levels; ++l) field(states_[l], (P >> (2 * (l + 1))) * (32 << l), l + 1 < levels ? ALWAYS : DOWN | GLOBAL | UP);
++        field(states_[levels], (P >> (2 * (levels + 1))) * (32 << levels) * 2, GLOBAL);
++        field(states_[0], P * 16, FRONT | DOWN | BEHIND);
++        field(features_, P * 16, FRONT);
++        up_bytes_ = P * 8 + 8192;        // of all levels, which flow::separate puts side by side
++        field(up_scratch_, up_bytes_, GLOBAL | UP | BEHIND);
++        value_bytes_ = P * 15 / 2 + 4096;
++        field(value_up_, value_bytes_, UP | BEHIND);
++        if (level_hold_bytes_) field(level_hold_, level_hold_bytes_, DOWN | UP);
++        field(global_state8_, padded * 1024, GLOBAL);
++        field(global_hidden_, padded * 4096, GLOBAL);
++        field(global_attended_, padded * 1024, GLOBAL);
++        field(global_state_fm_, padded * 2048, GLOBAL);
++        field(global_pooled_, std::max(padded * 512, (rs_dense_ & 16 ? (P >> 4) * 64 : (P >> 6) * 128) + 4096), GLOBAL);
++        resources_.place(std::move(fields), ALWAYS);
++        // In front of the global stage every kernel has read a row of its input before a kernel two further on writes over it: the
++        // pooled field goes over the features, the value fields over the half-resolution state (flow::separate makes the bands wait
++        // for it; tools/verify8 proves it from the final arguments).
++        pool_ = features_;
++        value_down_ = states_[0];
++    }
++
++    // The same for the FP16 path (lean_path16). FRONT is every kernel up to the last depthwise one of 512 channels, GLOBAL from the
++    // pooling behind it to the up linear out of the global stage, all launched whole, BEHIND the rest. Two states of halves at full
++    // width stand where FP8 has bytes: the skip is 64 P, the value fields 15 P a side.
++    void allocate_shared16() {
++        enum : unsigned { ENDS = FRONT | BEHIND };
++        const size_t P = static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height, out = static_cast<size_t>(picture_.width) * picture_.height;
++        frame_ = resources_.allocate<FrameData>(1);
++        conditioning_.residual_scale = &frame_->residual_scale;
++        zeros_ = resources_.allocate<Half>(1024);
++        check(cudaMemsetAsync(zeros_, 0, 1024 * sizeof(Half), stream()), "clear zero row");
++        head_ = zeros_;   // `last` composes: the pointer selects the kernel and nothing is written there
++        const size_t padded = (P / 4096 + 15) / 16 * 16;   // whole row tiles of tokens (global16.cuh)
++        // The rows past the tokens stay zero here, which makes them zero in every tensor computed from it.
++        g16_pooled_ = resources_.allocate<Half>(padded * 512);
++        check(cudaMemsetAsync(g16_pooled_, 0, padded * 512 * sizeof(Half), stream()), "clear a global tensor");
++        std::vector<EngineResources::Field> fields;
++        auto field = [&](auto*& at, size_t bytes, unsigned live) { fields.push_back({reinterpret_cast<void**>(&at), bytes, live, __LINE__}); };
++        field(history_, out * 8, ALWAYS);
++        field(warped_, out * 8, ALWAYS);
++        field(skip16_, P * 64, ALWAYS);
++        for (int l = 0; l < levels; ++l) field(states_[l], (P >> (2 * (l + 1))) * (64 << l), ALWAYS);
++        field(features_, P * 16, FRONT);
++        field(alt0_, P * 16, ENDS);
++        field(pool_, P * 4 + 8192, FRONT);
++        up_bytes_ = P * 8 + 8192;
++        field(up_scratch_, up_bytes_, GLOBAL | BEHIND);
++        value_bytes_ = P * 15 + 4096;
++        field(value_down_, value_bytes_, FRONT);
++        field(value_up_, value_bytes_, BEHIND);
++        pair16_scratch_bytes_ = 0;   // allocate(): the windows' private tiles, a stretch for each level when bands of two may run at once
++        for (int l = 1; l < levels; ++l) {
++            const int lw = geometry_.padded_width >> (l + 1), lh = geometry_.padded_height >> (l + 1);
++            const size_t level = static_cast<size_t>(blocks(lw + 4, 8) + 1) / 2 * 2 * blocks(lh, 8) * pair16_slot(32 << l) * sizeof(uint4);
++            pair16_scratch_bytes_ = flow16_bands_ >= 2 ? pair16_scratch_bytes_ + level : std::max(pair16_scratch_bytes_, level);
++        }
++        field(pair16_scratch_, pair16_scratch_bytes_, ENDS);
++        field(g16_state_, padded * 2048, GLOBAL);
++        field(g16_hidden_, padded * 8192, GLOBAL);
++        field(g16_attended_, padded * 2048, GLOBAL);
++        for (Half*& buffer : g16_qkv_) field(buffer, padded * 2048, GLOBAL);
++        resources_.place(std::move(fields), ALWAYS);
 +    }
 +
 +    // The first call comes from the uncaptured warm-up pass, never from inside a graph capture.
@@ -3494,7 +3803,8 @@ index 25f8092..23c091f 100644
 +                hold = std::max(hold, tiles.size() * 16 * c);
 +            }
 +        }
-+        if (hold) level_hold_ = resources_.allocate<Byte>(hold);
++        level_hold_bytes_ = hold;   // allocate_shared
++        if (hold && !lean_) level_hold_ = resources_.allocate<Byte>(hold);
 +        level_sync_ = resources_.allocate<int>(5);
 +        check(cudaMemsetAsync(level_sync_, 0, 5 * sizeof(int), stream()), "clear level counters");
 +    }
@@ -3955,7 +4265,10 @@ index 25f8092..23c091f 100644
 +    // `in_place`: the result replaces the source (through a scratch buffer of the largest tensor).
 +    const Half* g16_order(const Half* source, int n, int k, bool in_place = false) {
 +        const size_t count = size_t(n) * k;
-+        if (in_place && !g16_scratch_) g16_scratch_ = resources_.allocate<Half>(size_t(4096) * 1024);
++        if (in_place && !g16_scratch_) {
++            EngineResources::Passing passing(resources_);
++            g16_scratch_ = resources_.allocate<Half>(size_t(4096) * 1024);
++        }
 +        if (in_place && count > size_t(4096) * 1024) throw std::runtime_error("global16 scratch too small");
 +        Half* data = in_place ? g16_scratch_ : resources_.allocate<Half>(count);
 +        global16_weights<<<blocks(n * k / 2), threads, 0, stream()>>>(source, data, n * k / 2, k);
@@ -4028,7 +4341,12 @@ index 25f8092..23c091f 100644
 +        return result;
 +    }
 +    // BALANCED: launch through a job table when the layer has one (global_jobs).
++    // args.scale: the weights are bytes (global_weights).
 +    template<int MT, int P, int MODE, int NB = 1, bool BALANCED = false> void g16_dense(const Half* a, int tiles, int k, int n, const Half* w, const Global16& args) {
++        if constexpr (MODE <= G16_PROJECT) if (args.scale) return g16_launch<MT, P, MODE, NB, BALANCED, true>(a, tiles, k, n, w, args);
++        g16_launch<MT, P, MODE, NB, BALANCED, false>(a, tiles, k, n, w, args);
++    }
++    template<int MT, int P, int MODE, int NB, bool BALANCED, bool BYTES> void g16_launch(const Half* a, int tiles, int k, int n, const Half* w, const Global16& args) {
 +        constexpr int bytes = global16_bytes<MT, P, NB>;
 +        static_assert(bytes <= 48 * 1024, "global_dense_h needs the shared-memory opt-in");
 +        if constexpr (MODE <= G16_PROJECT) if (g16_cut_[MODE] > 0) {
@@ -4037,25 +4355,25 @@ index 25f8092..23c091f 100644
 +            if (jobs.table) {
 +                Global16 cut = args;
 +                cut.more = g16_rounds_[MODE] - 1;
-+                if (team == 1 && !cut.more) global_dense_h<MT, P, MODE, NB, true><<<jobs.ctas, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, cut, jobs.table);
-+                else global_dense_h<MT, P, MODE, NB, true, true><<<jobs.ctas, 32 * P * team, bytes * team, stream()>>>(a, tiles, k, n, w, cut, jobs.table);
++                if (team == 1 && !cut.more) global_dense_h<MT, P, MODE, NB, true, false, BYTES><<<jobs.ctas, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, cut, jobs.table);
++                else global_dense_h<MT, P, MODE, NB, true, true, BYTES><<<jobs.ctas, 32 * P * team, bytes * team, stream()>>>(a, tiles, k, n, w, cut, jobs.table);
 +                return;
 +            }
 +        }
 +        if constexpr (BALANCED) if (g16_jobs_) {
 +            cudaFuncAttributes attributes{};
-+            check(cudaFuncGetAttributes(&attributes, global_dense_h<MT, P, MODE, NB, true>), "query a kernel");
++            check(cudaFuncGetAttributes(&attributes, global_dense_h<MT, P, MODE, NB, true, false, BYTES>), "query a kernel");
 +            const int registers = std::max(1, ((attributes.numRegs + 7) & ~7) * 32 * P);
 +            const GlobalJobs jobs = global_jobs(n / 32 / NB, tiles, NB, MT, registers_per_sm_ / registers);
 +            if (jobs.table) {
-+                global_dense_h<MT, P, MODE, NB, true><<<jobs.ctas, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, args, jobs.table);
++                global_dense_h<MT, P, MODE, NB, true, false, BYTES><<<jobs.ctas, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, args, jobs.table);
 +                return;
 +            }
 +        }
 +        Global16 ordered = args;
 +        ordered.column_major = g16_column_major_;
 +        const dim3 grid = g16_column_major_ ? dim3(blocks(tiles, MT), n / 32 / NB) : dim3(n / 32 / NB, blocks(tiles, MT));
-+        global_dense_h<MT, P, MODE, NB><<<grid, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, ordered, nullptr);
++        global_dense_h<MT, P, MODE, NB, false, false, BYTES><<<grid, 32 * P, bytes, stream()>>>(a, tiles, k, n, w, ordered, nullptr);
 +    }
 +#ifdef NR_G16_PROBE
 +    template<int MODE> void g16_probe(int block, const Half* a, int tiles, int k, int n, const Half* w, const Global16& args) {
@@ -4076,7 +4394,7 @@ index 25f8092..23c091f 100644
 +        using T = G16Shape;
 +        const int c = layer.channels, tiles = blocks(tokens, 16);
 +        Global16 args{};
-+        args.out = g16_hidden_;
++        args.out = g16_hidden_; args.scale = layer.hscale[0];
 +#ifdef NR_G16_PROBE
 +        const int block = static_cast<int>(&given - global_.data());
 +        g16_probe<G16_EXPAND>(block, g16_state_, tiles, c, 4 * c, layer.hexpand, args);
@@ -4113,13 +4431,13 @@ index 25f8092..23c091f 100644
 +        if (parts & 1) {
 +        g16_dense<T::EXPAND_MT, T::EXPAND_P, G16_EXPAND, T::EXPAND_NB>(g16_state_, tiles, c, 4 * c, layer.hexpand, args);
 +        args = {};
-+        args.state = g16_state_; args.gain = layer.ffn_gain;
++        args.state = g16_state_; args.gain = layer.ffn_gain; args.scale = layer.hscale[1];
 +        g16_dense<T::CONTRACT_MT, T::CONTRACT_P, G16_CONTRACT, T::CONTRACT_NB, true>(g16_hidden_, tiles, 4 * c, c, layer.hcontract, args);
 +        mark("global c=1024 ffn");
 +        }
 +        if (!(parts & 2)) return;
 +        args = {};
-+        args.q = g16_qkv_[0]; args.k = g16_qkv_[1]; args.v = g16_qkv_[2]; args.temperature = layer.temperature;
++        args.q = g16_qkv_[0]; args.k = g16_qkv_[1]; args.v = g16_qkv_[2]; args.temperature = layer.temperature; args.scale = layer.hscale[2];
 +        g16_dense<T::QKV_MT, T::QKV_P, G16_QKV, T::QKV_NB>(g16_state_, tiles, c, 3 * c, layer.hqkv, args);
 +        {
 +            // NR_G16_ATT: the shape from a menu (a shape outside it: the default's). Every shape gives the same bits.
@@ -4135,7 +4453,7 @@ index 25f8092..23c091f 100644
 +            else attend(global_attention_h<T::ATT_WARPS, T::ATT_MT>, T::ATT_WARPS, T::ATT_MT);
 +        }
 +        args = {};
-+        args.state = g16_state_; args.gain = layer.attention_gain;
++        args.state = g16_state_; args.gain = layer.attention_gain; args.scale = layer.hscale[3];
 +        g16_dense<T::PROJECT_MT, T::PROJECT_P, G16_PROJECT, T::PROJECT_NB, true>(g16_attended_, tiles, c, c, layer.hproject, args);
 +        mark("global c=1024 attention");
 +#endif
@@ -5034,6 +5352,8 @@ index 25f8092..23c091f 100644
 +    void pipeline() {
 +        if (capturing_) fail_here("capture");
 +        ptx_natural_ = false;   // NR_PTX: the global state starts in this engine's layout unless g16_down says otherwise
++        // `first` writes its state into dw_a_, then the two pointers change places until `last` (onepass32h): dw_a_ is the value field between.
++        if (skip16_) { dw_a_ = skip16_; full_ = value_down_; }
 +        int w = geometry_.padded_width, h = geometry_.padded_height;
 +        int output_grid = blocks(geometry_.width * geometry_.height);
 +        // NR_RS_OLD & 1: the separate warp, features, lift, head and compose kernels (history of three halves per
@@ -5129,6 +5449,7 @@ index 25f8092..23c091f 100644
 +        w /= 2;
 +        h /= 2;
 +        bool down_pending = false, up_done = false, pooled_pair = false, down16_pending = false, pooled16 = false;
++        if (value_down_) dw_a_ = value_down_;
 +        for (int l = 0; l < levels; ++l) {
 +            int c = 32 << l;
 +            // V1: pooling, down linear and publication in one kernel (resample.cuh), from the level's state.
@@ -5251,6 +5572,7 @@ index 25f8092..23c091f 100644
 +        }
 +        if (g16_ && !g16_up_[levels - 1]) global16_leave<<<blocks(global_tiles * 64 * 8), threads, 0, stream()>>>(g16_state_, states_[levels], w * h, 1024, global_tiles);
 +        if (global_fm_ && !global_folded()) global_leave_fm<<<blocks(global_tiles * 1024), threads, 0, stream()>>>(global_state_fm_, states_[levels], w * h, global_tiles, 1024);
++        if (value_up_) dw_a_ = value_up_;
 +        for (int l = levels - 1; l >= 0; --l) {
 +            int c = 32 << l;
 +            if (up_done) {
@@ -5479,8 +5801,7 @@ index 25f8092..23c091f 100644
 +            std::vector<flow::Kernel> chain = flow::read_chain(reinterpret_cast<CUgraph>(resources_.graph), signatures);
 +            const auto known = std::count_if(chain.begin(), chain.end(), [](const flow::Kernel& k) { return k.kind != flow::OTHER; });
 +            if (known < 2) return false;
-+            const size_t padded_rows = static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height;
-+            flow::separate(chain, padded_rows * 32 * sizeof(Half), padded_rows * 8 * sizeof(Half),   // dw_a_, up_scratch_ (allocate)
++            flow::separate(chain, value_bytes_, up_bytes_,   // dw_a_, up_scratch_ (allocate)
 +                           [](const void*, size_t) -> CUtexObject { throw std::runtime_error("graph bands: no texture on the FP16 path"); },
 +                           pair16_scratch_bytes_);
 +            flow::Options options;
@@ -5561,6 +5882,10 @@ index 25f8092..23c091f 100644
 +            }
 +            capturing_ = false;
 +            check(cudaStreamEndCapture(stream(), &resources_.graph), "end CUDA graph capture");
++            if (const char* v = std::getenv("NR_MEM_INFO"); v && std::atoi(v)) {
++                dump_memory(resources_.graph, resources_.blocks, resources_.textures);
++                if (resources_.arena) nrlog::tee("  the arena: %.1f MB from the driver, %.1f of them not given to anything\n", resources_.arena->total() / 1048576.0, resources_.arena->room() / 1048576.0);
++            }
 +            const char* nodes = std::getenv("NR_NODES");
 +            if (nodes && std::strcmp(nodes, "1") == 0) dump_graph_nodes(resources_.graph, stream());
 +            if (const char* diag = std::getenv("NR_GDIAG")) global_diag(resources_.graph, stream(), std::atoi(diag));
@@ -5637,6 +5962,7 @@ index 25f8092..23c091f 100644
 +    int dwb_ = 3;        // NR_DWB
 +    int level_ = 8;      // NR_LEVEL: which levels run level.cuh
 +    LevelPlan level_plan_[levels][2];   // [level][encoder]
++    size_t level_hold_bytes_ = 0;
 +    Byte* level_hold_ = nullptr;        // the states between the stages of a level that takes several rounds
 +    int* level_sync_ = nullptr;
 +    QW wup_[levels]{}, wup2_[levels]{};   // up linears in unit order, K in fragment order: first and second term
@@ -5740,6 +6066,13 @@ index 25f8092..23c091f 100644
 +    Half *g16_state_ = nullptr, *g16_hidden_ = nullptr, *g16_attended_ = nullptr, *g16_pooled_ = nullptr;
 +    std::array<Half*, 3> g16_qkv_{};
 +    Half* g16_scratch_ = nullptr;
++    // The global blocks' matrices as bytes (global_weights): read by load(), on the card in one block.
++    static constexpr size_t in_codes = ~size_t(0);   // the offset of a tensor that is not in the slab
++    struct GlobalCodes { std::vector<uint8_t> codes; int exponent; };
++    std::unordered_map<std::string, GlobalCodes> global_codes_;
++    int global_bytes_ = 0;   // global_bytes_path
++    Byte *global_block_ = nullptr, *global_natural_ = nullptr;
++    size_t global_used_ = 0;
 +    std::array<const Half*, levels> g16_down_{}, g16_up_{};
 +    // NR_PTX (ptx.cuh): stages on nr-dropin's PTX kernels. Bits 1 and 2: the two halves of the FP16 path's global blocks.
 +    int ptx_stage_ = 0;
@@ -5791,8 +6124,10 @@ index 25f8092..23c091f 100644
 +    std::unordered_map<std::string, const Half*> calibrated_;   // load_calibrated
 +    Half* calibrated_slab_ = nullptr;
 +    static constexpr size_t small_tensor = 4096;   // values
-+    Half* raw_slab_ = nullptr;                      // the model's FP16 values, until release_raw
++    Half* raw_slabs_[2] = {};                       // the model's FP16 matrices: the global blocks', the others; until release_raw
 +    bool lean_ = false;                             // lean_path
++    Half *value_down_ = nullptr, *value_up_ = nullptr;   // dw_a_ in front of and behind the global stage (allocate_shared)
++    Half* skip16_ = nullptr;                        // the skip of `first` (allocate_shared16)
 +    size_t value_bytes_ = 0, up_bytes_ = 0;         // of dw_a_ and up_scratch_
 +    std::string calibration_out_;
 +    std::array<std::array<std::vector<double>, 4>, 8> calibration_sums_{};
@@ -6566,10 +6901,10 @@ index 15d5bf3..f0b9fc4 100644
      if args.width < 2 or args.height < 2 or args.frames < 3:
          parser.error("expected at least a 2x2 input and three frames")
 diff --git a/native/vodka_bridge.cpp b/native/vodka_bridge.cpp
-index 4daecf3..e659b5d 100644
+index 4daecf3..533c02c 100644
 --- a/native/vodka_bridge.cpp
 +++ b/native/vodka_bridge.cpp
-@@ -1,391 +1,974 @@
+@@ -1,391 +1,1011 @@
 -#include "vodka_bridge.h"
 -
 -#ifndef NOMINMAX
@@ -6980,6 +7315,7 @@ index 4daecf3..e659b5d 100644
 +#include <memory>
 +#include <stdexcept>
 +#include <string>
++#include <vector>
 +
 +namespace {
 +using Microsoft::WRL::ComPtr;
@@ -7148,10 +7484,19 @@ index 4daecf3..e659b5d 100644
 +    uint32_t motion_width = 0, motion_height = 0;
 +    DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
 +    uint64_t last_serial = 0;
-+    SharedBuffer input, output, motion;
++    SharedBuffer input, output;
++    // The vectors' buffers have the size and format of the vectors that come, not of the largest that may (guide_width x guide_height):
++    // a title gives them at its render size. When larger ones come they grow once, to that largest size, so that a render size that
++    // changes all the time does not pile them up; what they were before stays until the bridge goes,
++    // since a list the host has not submitted yet may name it.
++    std::unique_ptr<SharedBuffer> motion;
++    std::vector<std::unique_ptr<SharedBuffer>> outgrown;
++    std::vector<void*> outgrown_converted;
++    size_t motion_room = 0, converted_room = 0;   // bytes
 +    SharedFence ready, done;
 +    void* engine = nullptr;
-+    void* converted_motion = nullptr;
++    void* converted_motion = nullptr;   // R16G16_FLOAT vectors as the engine's float2
++    ComPtr<ID3D12Device> device;
 +    cudaStream_t stream = nullptr;
 +    CUmodule module = nullptr;
 +    CUfunction unpack = nullptr;
@@ -7181,6 +7526,31 @@ index 4daecf3..e659b5d 100644
 +        }
 +    }
 +
++    void make_motion_room(uint32_t w, uint32_t h, DXGI_FORMAT format) {
++        const uint32_t texel = format == DXGI_FORMAT_R32G32_FLOAT ? 8 : 4;
++        auto pitched = [&](uint32_t across) { return (size_t(across) * texel + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~size_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1); };
++        const size_t pitch = pitched(w);
++        const size_t converted = texel == 4 ? size_t(w) * h * 8 : 0;
++        if (!motion || pitch * h > motion_room || converted > converted_room) check(cudaSetDevice(ordinal), "Select CUDA device");
++        if (!motion || pitch * h > motion_room) {
++            auto larger = std::make_unique<SharedBuffer>();
++            const uint32_t across = motion ? guide_width : w, down = motion ? guide_height : h;
++            larger->create(device.Get(), across, down, texel);
++            if (motion) outgrown.push_back(std::move(motion));
++            motion = std::move(larger);
++            motion_room = pitched(across) * down;
++        }
++        motion->pitch = uint32_t(pitch);
++        if (converted > converted_room) {
++            void* larger = nullptr;
++            const size_t bytes = converted_motion ? size_t(guide_width) * guide_height * 8 : converted;
++            check(cudaMalloc(&larger, bytes), "Allocate decoded motion");
++            if (converted_motion) outgrown_converted.push_back(converted_motion);
++            converted_motion = larger;
++            converted_room = bytes;
++        }
++    }
++
 +    ~Bridge() {
 +        cudaSetDevice(ordinal);
 +        if (stream) cudaStreamSynchronize(stream);
@@ -7190,6 +7560,7 @@ index 4daecf3..e659b5d 100644
 +        }
 +        if (module) cuModuleUnload(module);
 +        if (converted_motion) cudaFree(converted_motion);
++        for (void* gone : outgrown_converted) cudaFree(gone);
 +        if (engine) nr_destroy(engine);
 +    }
 +};
@@ -7295,11 +7666,9 @@ index 4daecf3..e659b5d 100644
 +        bridge->stream = static_cast<cudaStream_t>(nr_stream(bridge->engine));
 +        bridge->input.create(device, width, height, 4);
 +        bridge->output.create(device, width, height, 4);
-+        bridge->motion.create(device, guide_width, guide_height, 8);
++        bridge->device = device;
 +        bridge->ready.create(device);
 +        bridge->done.create(device);
-+        check(cudaMalloc(&bridge->converted_motion, size_t(guide_width) * guide_height * 8),
-+              "Allocate decoded motion");
 +        check_driver(cuModuleLoadData(&bridge->module, motion_ptx), "Load motion unpack PTX");
 +        check_driver(cuModuleGetFunction(&bridge->unpack, bridge->module, "unpack_motion"),
 +                     "Find motion unpack PTX function");
@@ -7348,6 +7717,7 @@ index 4daecf3..e659b5d 100644
 +            const auto format = motion->GetDesc().Format;
 +            if (format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT) {
 +                require_surface(motion, motion_width, motion_height, format);
++                bridge.make_motion_room(motion_width, motion_height, format);
 +                bridge.motion_format = format;
 +            }
 +        }
@@ -7355,7 +7725,7 @@ index 4daecf3..e659b5d 100644
 +        bridge.motion_height = motion_height;
 +        copy_in(list, proxy, bridge.input, DXGI_FORMAT_R8G8B8A8_UNORM, bridge.width, bridge.height);
 +        if (bridge.motion_format != DXGI_FORMAT_UNKNOWN)
-+            copy_in(list, motion, bridge.motion, bridge.motion_format, motion_width, motion_height);
++            copy_in(list, motion, *bridge.motion, bridge.motion_format, motion_width, motion_height);
 +    });
 +}
 +
@@ -7394,8 +7764,8 @@ index 4daecf3..e659b5d 100644
 +            frame.motion_height = bridge.motion_height;
 +            frame.motion_scale_x = motion_scale_x;
 +            frame.motion_scale_y = motion_scale_y;
-+            frame.motion_pitch = bridge.motion.pitch;
-+            frame.motion_xy = address(bridge.motion.data);
++            frame.motion_pitch = bridge.motion->pitch;
++            frame.motion_xy = address(bridge.motion->data);
 +            if (bridge.motion_format == DXGI_FORMAT_R16G16_FLOAT) {
 +                uint64_t input = frame.motion_xy;
 +                uint64_t output = address(bridge.converted_motion);
@@ -7488,6 +7858,7 @@ index 4daecf3..e659b5d 100644
 +            const auto format = motion->GetDesc().Format;
 +            if (format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT) {
 +                require_surface(motion, motion_width, motion_height, format);
++                bridge.make_motion_room(motion_width, motion_height, format);
 +                bridge.motion_format = format;
 +            }
 +        }
@@ -7495,7 +7866,7 @@ index 4daecf3..e659b5d 100644
 +        bridge.motion_height = motion_height;
 +        copy_in_bare(list, picture, bridge.input, picture_format, bridge.width, bridge.height);
 +        if (bridge.motion_format != DXGI_FORMAT_UNKNOWN)
-+            copy_in_bare(list, motion, bridge.motion, bridge.motion_format, motion_width, motion_height);
++            copy_in_bare(list, motion, *bridge.motion, bridge.motion_format, motion_width, motion_height);
 +    });
 +}
 +
@@ -7542,7 +7913,8 @@ index 4daecf3..e659b5d 100644
 +    if (pitch) *pitch = 0;
 +    if (!opaque || which > 2) return nullptr;
 +    auto& bridge = *static_cast<Bridge*>(opaque);
-+    const SharedBuffer& buffer = which == 0 ? bridge.input : which == 1 ? bridge.output : bridge.motion;
++    if (which == 2 && !bridge.motion) return nullptr;   // no vectors have come yet
++    const SharedBuffer& buffer = which == 0 ? bridge.input : which == 1 ? bridge.output : *bridge.motion;
 +    if (pitch) *pitch = buffer.pitch;
 +    return buffer.resource.Get();
 +}
@@ -7697,7 +8069,7 @@ index 4daecf3..e659b5d 100644
 +            cudaMemcpyAsync(tune.input, bridge.input.data, size_t(bridge.input.pitch) * bridge.height, cudaMemcpyDeviceToDevice, bridge.stream)) {
 +            ++other->failures;
 +            mode = NR_TUNE_PLAIN;
-+        } else if ((frame.flags & NR_MOTION) && frame.motion_xy == address(bridge.motion.data)) {
++        } else if ((frame.flags & NR_MOTION) && frame.motion_xy == address(bridge.motion->data)) {
 +            ++other->failures;      // vectors read from the shared buffer itself (RG32F) are not there any more behind the fence
 +            mode = NR_TUNE_PLAIN;
 +        }

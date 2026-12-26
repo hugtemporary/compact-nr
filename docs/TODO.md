@@ -17,10 +17,9 @@ Decisions: [DECISIONS.md](DECISIONS.md).
 
 ## The loader (INTEGRATION §I20, DECISIONS §D50, §D52)
 
-It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test2`, for that host only. Left:
+It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ran in 0.8.1. Left:
 
 - Reading testers' reports.
-- LarpMoreBetter 0.9.0: not run there yet (ledger, 2026-12-27).
 - A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
   (ledger, 2026-12-25). The user saw it without ours too: the host's. Not measured without the loader
   (`run.ps1 -NoMods`); the testers' notice says to restart.
@@ -66,7 +65,7 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
   has no recorded hashes for the merged weights.
-- **Next (user): the FP16 path's card memory**: end of `measurements/2026-12-27.md`.
+- Card memory, about 25 MB more at 1080p on FP8 and 34 on FP16: two more overlays between bands (end of `measurements/2026-12-27.md`).
 - **INT8 for the RTX 30 (user, 2026-12-27)**: s8 `m16n8k32` (sm_80 and newer) in place of f16 `m16n8k16` on the V2 path.
   - Why: an RTX 3060 takes 15.5 ms at 1080p and the aim is about 10. Its tensor cores alone need about 8 ms in FP16 (computed: 28 SMs
     at 1.85 GHz), about 4 in INT8. Probed on machine A only: one product takes 0.55 of its FP16 time; the bound on the frame there

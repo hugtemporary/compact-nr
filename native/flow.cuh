@@ -95,6 +95,7 @@ struct Kernel {
     bool packed = true;             // the first row is above the low 8 bits of its argument (onepass32_e4's `order`)
     int reach = 1;                  // LIFT to HEAD: rows of its input above and below a row of its output that count
     int spare = 0;                  // and rows below those that it fetches and does not use
+    bool in_order = false;          // a band waits for every band above its rows too: what they read is written over (separate)
     bool skip16 = false, out16 = false;   // onepass32_e4: its skip, its result is a state of 16 channels (narrow16.cuh)
     int tall = 0;                   // LIFT to HEAD: rows per CTA to aim at (0: Options::band_rows)
     bool parts = false;             // duo32_e4, enc16_e4: the rows of all strips are one list, cut into as many parts as there are CTAs
@@ -554,10 +555,25 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
         const Kernel* reader = i + 1 < chain.size() ? &chain[i + 1] : nullptr;
         if (chain[i].kind == DEPTHWISE && chain[i].up && !(reader && (reader->kind == MERGE || (reader->kind == TOKENS && reader->scale == -1) || ((reader->kind == PAIR || reader->kind == FRONT) && reader->in == 3)))) chain[i].kind = OTHER;
     }
-    size_t value_at = 0, up_at = 0, shift = 0, merged_at = 0, pooled_at = 0;
+    // In front of the global stage the engine may have given the value fields no memory of their own (allocate_shared): all of them lie
+    // from the start of the half-resolution state, and the pooled field on the features. A row of each lies above the rows of the field
+    // under it that are still read, as a level has half the rows of the one before and no more bytes in each; but only if no band above
+    // is still running. So those bands wait for all bands above them (in_order), and the fields stay where they are.
+    for (size_t i = 0; i + 1 < chain.size() && chain[i].kind != OTHER; ++i) {
+        if (chain[i].kind != POOL || !chain[i].parts || chain[i + 1].kind != PAIR || chain[i + 1].in != 4) continue;
+        CUDA_RESOURCE_DESC range{};
+        ok(cuTexObjectGetResourceDesc(&range, chain[i].arg<CUtexObject>(0)), "range of a texture");
+        const auto& tail = chain[i + 1].args[chain[i + 1].tail_at];
+        if (*reinterpret_cast<const CUdeviceptr*>(tail.data() + tail.size() - sizeof(void*)) != range.res.linear.devPtr) continue;
+        for (size_t j = 1; j < chain.size() && chain[j].kind != OTHER; ++j) chain[j].in_order = true;
+    }
+    // A kernel launched whole (the global stage) waits for all in front of it: behind one the value fields start over, in the same
+    // buffer or in one of that side's own (Engine::allocate_shared16).
+    size_t value_at = 0, value_most = 0, up_at = 0, shift = 0, merged_at = 0, pooled_at = 0;
     bool moved = false;   // the kernel in front writes the up field `shift` bytes into the buffer
     for (size_t i = 0; i + 1 < chain.size(); ++i) {
         Kernel &p = chain[i], &d = chain[i + 1];
+        if (p.kind == OTHER) value_at = 0;
         if (p.kind == TOKENS) {   // r5/hmid
             // The merge writes a field (pool_) that the block behind it reads: a region for each level, as for the up field.
             if (p.scale == -1) {
@@ -607,9 +623,12 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
         auto& tail = p.args[p.tail_at];
         unsigned char*& out = *reinterpret_cast<unsigned char**>(tail.data() + tail.size() - sizeof(void*));   // PairTail::out
         if (out != d.arg<unsigned char*>(1)) throw std::runtime_error("graph bands: the depthwise kernel does not read the value field of the window kernel in front of it");
-        out += value_at;
-        d.arg<unsigned char*>(1) += value_at;
-        value_at += static_cast<size_t>(p.width) * p.height * p.channels * p.value_unit;
+        if (!p.in_order) {
+            out += value_at;
+            d.arg<unsigned char*>(1) += value_at;
+            value_at += static_cast<size_t>(p.width) * p.height * p.channels * p.value_unit;
+            value_most = std::max(value_most, value_at);
+        }
         moved = d.up;
         if (d.up) {   // FP16, half the channels
             up_at = (up_at + 511) / 512 * 512;
@@ -618,7 +637,7 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
             up_at += static_cast<size_t>(d.width) * d.height * d.channels;
         }
     }
-    if (value_at > value_bytes || up_at > up_bytes || merged_at > up_bytes || pooled_at > up_bytes) throw std::runtime_error("graph bands: the regions of the levels do not fit their buffer");
+    if (value_most > value_bytes || up_at > up_bytes || merged_at > up_bytes || pooled_at > up_bytes) throw std::runtime_error("graph bands: the regions of the levels do not fit their buffer");
     trim(chain);
 }
 
@@ -828,7 +847,7 @@ inline CUgraphExec build(const std::vector<Kernel>& chain, Plan& p) {
             const bool all = i == 0 || !related(k, chain[i - 1]);
             now.clear();
             auto add = [&](const CUDA_KERNEL_NODE_PARAMS& params, const Band& b) {
-                const int rows = i ? chain[i - 1].span() : 0, lo = all ? 0 : first_needed(k, chain[i - 1], b.r0), hi = all ? rows : need(k, chain[i - 1], b.r1);
+                const int rows = i ? chain[i - 1].span() : 0, lo = all || k.in_order ? 0 : first_needed(k, chain[i - 1], b.r0), hi = all ? rows : need(k, chain[i - 1], b.r1);
                 std::vector<CUgraphNode> after;
                 Record record{static_cast<int>(i), static_cast<unsigned>(params.gridDimX * params.gridDimY * params.gridDimZ), static_cast<unsigned>(params.gridDimX), static_cast<unsigned>(params.gridDimY), {}, {}};
                 for (const Made& m : before) {

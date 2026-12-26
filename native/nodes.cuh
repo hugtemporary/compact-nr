@@ -282,3 +282,41 @@ inline void dump_overlap(cudaGraph_t captured, cudaStream_t stream) {
         }
     }
 }
+
+// NR_MEM_INFO=1: the engine's allocations, by the line of engine.cu that made them, with the kernels of the captured chain whose
+// arguments point into each (a pointer anywhere in an argument, or a texture over it). None: nothing in a frame uses it, unless its
+// address stands in the frame slot or in a table on the card. Two that never meet in a stretch of kernels can share their memory.
+template<class Blocks, class Textures> void dump_memory(cudaGraph_t captured, const Blocks& blocks, const Textures& textures) {
+    const std::vector<flow::Kernel> chain = flow::read_chain(reinterpret_cast<CUgraph>(captured), {});
+    std::vector<std::vector<int>> users(blocks.size());
+    for (size_t k = 0; k < chain.size(); ++k) {
+        nrlog::tee("  kernel %2zu %.150s\n", k, chain[k].name.c_str());
+        size_t offset = 0, size = 0;
+        for (size_t a = 0; cuFuncGetParamInfo(chain[k].params.func, a, &offset, &size) == CUDA_SUCCESS; ++a) {
+            for (size_t at = 0; at + 8 <= size; at += 8) {
+                unsigned long long value;
+                std::memcpy(&value, static_cast<const char*>(chain[k].params.kernelParams[a]) + at, 8);
+                for (const auto& texture : textures) if (value == texture.object) value = reinterpret_cast<unsigned long long>(texture.data);
+                for (size_t b = 0; b < blocks.size(); ++b) {
+                    const auto base = reinterpret_cast<unsigned long long>(blocks[b].at);
+                    if (value < base || value >= base + blocks[b].bytes) continue;
+                    if (users[b].empty() || users[b].back() != int(k)) users[b].push_back(int(k));
+                }
+            }
+        }
+    }
+    double sum = 0, small = 0, idle = 0;
+    std::map<int, double> nobody;   // of which no argument points into, by line
+    for (size_t b = 0; b < blocks.size(); ++b) {
+        const double mb = blocks[b].bytes / 1048576.0;
+        sum += mb;
+        if (users[b].empty()) idle += mb;
+        if (users[b].empty()) nobody[blocks[b].line] += mb;
+        if (mb < 0.5) { small += mb; continue; }
+        std::string list;
+        for (int k : users[b]) list += " " + std::to_string(k);
+        nrlog::tee("  %8.2f MB  line %4d  kernels:%s\n", mb, blocks[b].line, list.empty() ? " none" : list.c_str());
+    }
+    nrlog::tee("  %.1f MB in %zu allocations; %.1f in those under 0.5 MB; %.1f that no argument points into\n", sum, blocks.size(), small, idle);
+    for (const auto& line : nobody) nrlog::tee("    line %4d  %.2f MB\n", line.first, line.second);
+}
