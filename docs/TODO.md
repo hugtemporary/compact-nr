@@ -33,20 +33,20 @@ It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test1`, for th
 |---|---|---|
 | One retry after a failed frame in the NGX layer, then pass-through for the session | DECISIONS §D42 | `ngx/src`; the fault tests of `ngx/run_tests.sh` |
 | Default intensity 1.25 in the DLL itself | §D47 | the loader sets it; the `.qcal`, the gate and the examples at that intensity |
-| The 16-channel network in the merged engine, off unless a `.narrow` file lies beside the weights | §D46, §O20 | sources of the port of 2026-12-24 in `swarm/r4/narrow/native/` (local); the refit's caches in `swarm/r4/prune/work/` (local) |
 | Plans per card family inside the DLL, chosen at creation | §D45, step 1 | presupposed from SM count and architecture until a card of the family has measured; say so in the plan |
-| A search of the plan inside the DLL on the player's card | §D45, step 2 | no visible stall; defaults until a candidate wins beyond the noise in both orders; kept per card, driver and build |
+| The search of the plan inside the DLL: a prototype, off (NATIVE §N17) | §D45, step 2 | open: two late pictures at each creation; a run beside a game |
 | The hosts show whether the network runs and on which path | INTEGRATION §I19 | `CompactNR.Running`, `CompactNR.Path` are written by the layer; no host reads them |
 | The release of the feature in a game | INTEGRATION §I19 | both sessions of 2026-12-25 ended on the host's timeout, without `ReleaseFeature` or `Shutdown1` |
 
 ## Waiting for the user
 
+- **Three decisions of round 5** (NATIVE §N21): the 16-channel ends (§O20), small padding (§O29), `NR_PTX=12` on the FP16 path (§O27).
 - Sending `native/out/kit_rtx20.zip` to the tester with the RTX 2080 Ti, when he is available (§O22).
 
 ## Waiting for hardware
 
 - **A Turing card**: this engine's FP16 path against nr-dropin's and the bar of about 8 ms (§D30, §O22); which stages go
-  onto nr-dropin's kernels there (§D33, §D38); its kernels in the bands (§O27); launch geometry for many SMs (§D40);
+  onto nr-dropin's kernels there (§D33, §D38; first `NR_PTX=12`, §O27); launch geometry for many SMs (§D40);
   the tuners on the card they were made for (§D35). How to read the tester's files: `reports/merge/handoff.md`, section 6.
 - **An RTX 30**: an RTX 3060 ran the quick card test (15.5 ms, NATIVE §N20). To ask of it: `python card_test.py` without
   `--quick` (variants and tuner), and the game. **An RTX 40**: never run. The kit: `native/out/kit_cards.zip`
@@ -60,9 +60,10 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 
 ## Not started
 
+- `m16n8k16` at 720p (§N21): a register limit by size, or `NR_V2_ROWS=12`.
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
   has no recorded hashes for the merged weights.
-
-- INT8 on the V2 path.
-- Track the V1 race checker (`verify.cpp`, NATIVE §N15; local copy in `swarm/r4/narrow/probe/`).
+- INT8 on the V2 path: error 6.8e-5, at most −4.7 ms on machine A (computed); an exception to R3 (`reports/round5/scout.md`).
+- For the author: 2:4 sparse weights, FP4 in the global blocks (same report).
+- Round 5 in a game and a release.

@@ -4,9 +4,8 @@
                                  [--env A=1,B=2] [--quick] [--intensity F] [--json out.json]
 
 **It takes tools/gpu.lock itself**, once per run: the GPU steps of its engine processes (candidate FP8, FP16 check,
-repeat) run back to back under one hold (15 to 55 s), and the metrics are computed after the lock is released. Do NOT
-run it under `sh tools/gpu.sh`: the lock is not re-entrant and the gate would wait on its own caller until the lock
-is stolen after 15 minutes.
+repeat) run back to back under one hold (15 to 55 s), and the metrics are computed after the lock is released. Its
+class is "check" (tools/gpu_lock.py): it may share the card with another check, never with a timing.
 
 What it runs (each DLL configuration in its own process: the engine reads its switches when the DLL is loaded;
 NR_ALLOW_NEWER_SM=1 is set, every inherited NR_* variable is dropped, --env adds the candidate's switches):
@@ -184,11 +183,10 @@ def parse_env(text):
 
 
 class GpuLock(gpu_lock.GpuLock):
-    """The lock of tools/gpu.sh: the main working tree's, taken in order of arrival (tools/gpu_lock.py)."""
+    """The lock of tools/gpu.sh, class "check". need: MB of the card's memory at the peak (docs/reports/round5/meas.md)."""
 
-    def __init__(self):
-        super().__init__(say=lambda text: log(f"  {text}. If this gate was started under tools/gpu.sh, stop it: "
-                                              f"the gate takes the lock itself"))
+    def __init__(self, need=1700):
+        super().__init__("check", need=need, say=lambda text: log(f"  {text}"))
 
 
 # ---- sets -----------------------------------------------------------------------------------------------------------

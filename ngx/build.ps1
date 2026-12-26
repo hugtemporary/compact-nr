@@ -40,7 +40,7 @@ New-Item -ItemType Directory -Force $obj | Out-Null
 # /EHa: a structured exception that crosses this layer's frames releases their locks and references (common.h).
 $flags = '/nologo /O2 /EHa /MT /W3 /std:c++17 /DUNICODE /D_UNICODE'
 $libs = 'd3d12.lib dxgi.lib dxguid.lib'
-$sources = "`"$root\src\common.cpp`" `"$root\src\feature.cpp`" `"$root\src\exports.cpp`""
+$sources = "`"$root\src\common.cpp`" `"$root\src\feature.cpp`" `"$root\src\selftune.cpp`" `"$root\src\exports.cpp`""
 $res = "rc /nologo /fo `"$obj\version.res`" `"$root\src\version.rc`""
 $test = "cl /nologo /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE `"$root\test\test_host.cpp`" /Fo`"$obj\\`" /Fe`"$(Join-Path $root 'out')\test_host.exe`" /link $libs"
 if ($OneFile) {
@@ -67,7 +67,7 @@ if ($OneFile) {
     # The link is compile.cmd's, which runs in native\: this folder as seen from there, so that no path needs quotes.
     $here = '..\' + (Split-Path $root -Leaf) + "\out\$kind\obj"
     $def = '..\' + (Split-Path $root -Leaf) + '\src\nvngx_dlssnr.def'
-    $link = "$here\common.obj $here\feature.obj $here\exports.obj $here\version.res -Xlinker /DEF:$def -ldxguid"
+    $link = "$here\common.obj $here\feature.obj $here\selftune.obj $here\exports.obj $here\version.res -Xlinker /DEF:$def -ldxguid"
     if ($Weights) { $link = "$here\weights.res $link" }
     $objects = "out\obj\$engineKind"
     $name = 'nvngx_dlssnr.dll'

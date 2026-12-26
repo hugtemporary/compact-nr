@@ -1,7 +1,7 @@
 """Ten frames per size through one DLL, covering what the gate does not: large and leaving motion, a motion field of another size,
 intensity, live parameters (nr_set_params), frames without motion, resets, padded pitches, random alpha. Prints one hash per frame.
   python tools/quality/contract.py run <dll> <out.json> <WxH> ...     (switches from the environment)
-  Not under tools/gpu.sh: the frames are made first, then it takes the lock itself, once per size.
+  The frames are made first, then it takes the GPU lock itself (class "check"), once per size.
   python tools/quality/contract.py compare <a.json> <b.json>"""
 import ctypes as C, hashlib, json, os, sys
 from pathlib import Path

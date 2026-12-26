@@ -72,7 +72,7 @@ def run(args):
         waiting.append((job, env))
     while waiting:
         batch, waiting = waiting[:3], waiting[3:]
-        with gate.GpuLock():
+        with gate.GpuLock(need=5000):
             running = [subprocess.Popen([sys.executable, __file__, "--worker", str(j)], env=e) for j, e in batch]
             if any([p.wait() for p in running]):
                 raise SystemExit("an engine process failed")
@@ -108,7 +108,7 @@ def report(args):
         given = [np.ascontiguousarray(gate.input_rgb(s, k, seq, inputs)) for k in picks]
         rows = sweep.measure_all(Picked(stacks, picks), given, [stacks[0][k] for k in picks])
         extra = []
-        with gate.GpuLock(), torch.inference_mode():
+        with gate.GpuLock(need=5000), torch.inference_mode():
             load = lambda a: torch.from_numpy(np.array(a)).cuda().float()
             for st in stacks:
                 e = {}

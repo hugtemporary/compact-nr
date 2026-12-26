@@ -141,7 +141,7 @@ def main():
                                           "--out", work / "selftest_result.txt"], "selftest_result.txt")
             elif step == "frame":
                 if a.quick:
-                    runs = short + ["nodes"]
+                    runs = short + (["ptx12", "nodes", "nodes12"] if turing else ["nodes"])
                 elif fp16:
                     runs = card.default_runs(True).split(",")
                 else:

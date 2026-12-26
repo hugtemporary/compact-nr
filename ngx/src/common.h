@@ -41,6 +41,16 @@ struct EngineApi {
     void (*set_intensity)(void*, float) = nullptr;  // round 3; absent in older engines
     int (*set_params)(void*, const ModelParams*) = nullptr;  // absent in older engines
     const char* (*engine_path)(void*) = nullptr;  // which rung of its chain the engine is on; absent in engines before 2026-12-25
+    // What selftune.cpp needs (native/vodka_bridge.h, nr_d3d12_tune_*); all there, or tune_make is null.
+    int (*create_plan)(const wchar_t*, void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, void**) = nullptr;
+    int (*tune_card)(void*, void*) = nullptr;
+    int (*tune_start)(void*) = nullptr;
+    int (*tune_make)(void*, const wchar_t*, const char*, const volatile long*, void**) = nullptr;
+    void (*tune_drop)(void*, void*, const volatile long*) = nullptr;
+    void (*tune_stop)(void*, const volatile long*) = nullptr;
+    int (*tune_enqueue)(void*, uint64_t, uint32_t, float, float, void*, uint32_t) = nullptr;
+    int (*tune_times)(void*, void*, uint32_t, uint32_t*) = nullptr;
+    int (*tune_checked)(void*, void*, uint32_t*, uint32_t*, uint32_t*) = nullptr;
     std::wstring path, weights;
     bool built_in = false;  // the engine inside this DLL
 };

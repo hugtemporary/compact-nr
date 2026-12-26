@@ -25,6 +25,7 @@
 // inside the engine it is not called again. NR_NGX_PASSTHROUGH=0 gives the answers of before: creation
 // refused, the frame an error.
 #include "feature.h"
+#include "selftune.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
@@ -238,6 +239,7 @@ bool env_on(const wchar_t* name) {
 
 void Feature::fail(const char* what) {
     if (!failed.exchange(true)) nrlog("given up: %s", what);
+    if (tune) tune->abandon();
 }
 
 uint64_t Feature::marker_seen() const { return marker_now ? *marker_now : 0; }
@@ -405,6 +407,12 @@ bool Feature::make_engine(NgxResult* result, std::string* why) {
     const bool returned = guarded("engine create", [&] {
         if (fault_now("create-av")) fault_raise("create-av");
         if (fault_now("create-throw")) fault_raise("create-throw");
+        // Self-tuning (selftune.h): the plan an earlier run found. One the engine cannot be made with never stops creation.
+        const std::string plan = SelfTune::wanted() ? SelfTune::stored(device.Get(), width, height) : std::string();
+        if (!plan.empty() && api->create_plan(api->weights.c_str(), device.Get(), width, height, width, height, plan.c_str(), &bridge) == 0) {
+            status = 0;
+            return;
+        }
         status = fault_now("create-error") ? 1
                  : api->create(api->weights.c_str(), device.Get(), width, height, width, height, &bridge);
     }, &fault);
@@ -442,6 +450,7 @@ bool Feature::make_engine(NgxResult* result, std::string* why) {
         swprintf_s(name, L"compact-nr slot %d output", i);
         s.out->SetName(name);
     }
+    if (SelfTune::wanted()) tune = SelfTune::start(api, bridge, device.Get(), width, height, &poisoned);
     return true;
 }
 
@@ -476,6 +485,12 @@ Feature::~Feature() {
     // A thread that could not be joined must not end the process with the object.
     if (worker.joinable()) worker.detach();
     if (watchdog.joinable()) watchdog.detach();
+    // The search ends ahead of the engine. If its thread hangs in the driver, both are left as they are.
+    if (tune) {
+        SelfTune* const gone = tune;
+        if (gone->finish()) { tune = nullptr; delete gone; }
+        else poisoned = true;
+    }
     guarded("feature release", [&] {
         // A queue may still wait for the engine's output fence (ours in list mode, the host's in queue mode). The
         // engine gets two seconds to signal it; then it is signalled from here, so that nothing waits for ever.
@@ -861,7 +876,7 @@ bool Feature::run_network_calls(ID3D12CommandQueue* queue, ID3D12GraphicsCommand
         said_model = true;
     }
     // NR_NGX_FAULT=stall: the engine is not given the frame, so its output fence never comes (the watchdog's case).
-    if (!fault_now("stall") && api->enqueue(bridge, serial, reset ? 1u : 0u, sx, sy)) {
+    if (!fault_now("stall") && (tune ? tune->enqueue(serial, reset ? 1u : 0u, sx, sy) : api->enqueue(bridge, serial, reset ? 1u : 0u, sx, sy))) {
         nrlog("enqueue: %s", api->error());
         return false;
     }

@@ -14,9 +14,9 @@ Developed and measured on one machine, a laptop with an RTX 5060 (8 GB); testers
 
 | What | Result at 1080p | Where |
 |---|---|---|
-| Fast path, FP8 (RTX 40 and 50) | **6.06 to 6.08 ms** a frame; 6.0 to 6.1 ms inside a game | the development machine |
+| Fast path, FP8 (RTX 40 and 50) | **6.06 to 6.08 ms** a frame; 6.0 to 6.1 ms inside a game; since round 5 about 0.1 ms less with the RTX 50 kernels, 0.06 with the RTX 40 ones, both measured on this RTX 5060 | the development machine |
 | FP16 path, RTX 30 | **15.5 ms** (15.0 ms with a smaller border) | a tester's RTX 3060 12 GB, the released DLL, not tuned |
-| FP16 path with the same instruction as on RTX 30 | 11.0 ms | the development machine |
+| FP16 path with the same instruction as on RTX 30 | 11.0 ms; since round 5 about 0.2 ms less with the RTX 30 kernels (0.4 with the RTX 50 ones) | the development machine; round 5 has not run on an RTX 30 |
 | FP16 path with the kernels for RTX 20 | 15.85 ms | the development machine |
 | FP16 path, RTX 20, an engine of a few days earlier | 10.24 ms | a tester's RTX 2080 Ti |
 | NVIDIA's full network in an open reference engine, for comparison | 20.3 ms | the development machine |

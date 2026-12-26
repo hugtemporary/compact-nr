@@ -584,6 +584,7 @@ VARIANTS = {
     "lift_folded": lambda r: _renamed(make_ffn_c32_v2(CFG75, "lift", 8, max_regs=r, folded=True), "_f16_k8", "_lr_f16_k8"),
     "up": lambda r: _renamed(make_ffn_c32_v2(CFG75, "up", 8, max_regs=r, hold_gains="skip"), "_f16_k8", "_lr_f16_k8"),
     "dw3x3": lambda r: _renamed(make_dwconv3x3_f16x2(CFG75, max_regs=r), "_f16x2", "_lr_f16x2"),
+    "dw3x3_rows": lambda r: _renamed(make_dwconv3x3_f16x2(CFG75, max_regs=r, rows=True), "_f16x2", "_lr_f16x2"),
 }
 
 

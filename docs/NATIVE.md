@@ -174,10 +174,10 @@ order of arrival, from every worktree). The ledger's "How to reproduce" has the 
 | `tools/replay/replay.py` | A captured sequence through the PyTorch reference and the engine (INTEGRATION §I13); judges a change that reorders sums |
 | `tools/verify16/` | Race checker of the FP16 graph in bands (§N13) |
 | `tools/selftest.py`, `tools/chain_test.py` | `nr_self_test`; the fallback chain under forced failures (§N17) |
-| `tools/ptx/check_global.py`, `check_level512.py`, `check_levels.py`, `check_c32.py`, `check_fp8.py` | nr-dropin's kernels against references, stage by stage |
+| `tools/ptx/check_*.py` | nr-dropin's kernels against references, stage by stage |
 | `tools/tune_engine.py`, `tools/ptx/tune_ptx.py`, `tools/ptx/candidates.py`, `tools/tune_card.py` | The tuners (§N17) |
 | `tools/qcal/`, `tools/calibrate_global.py`, `tools/dropin_pack.py` | The calibration files (§N11); nr-dropin's weight pack to a weight file and its `.qcal` (§N16) |
-| `tools/quality/close.py`, `tools/make_kit.sh` | Further tools of the merge (`docs/reports/merge/pack.md`); the tester's kit (DECISIONS §O22) |
+| `tools/make_kit.sh` | The tester's kit (DECISIONS §O22) |
 
 `NR_PROFILE=n` prints a per-stage profile to stderr at creation (a synchronize per stage; mean of n passes, from
 n = 2 with history so the warp does its real work). Inside the graph the stages cost less than it says: use
@@ -197,6 +197,7 @@ The round-by-round table that stood here is replaced by the reports. Which repor
 | 2026-12-24 | round 4 | the V1 graph in bands, round-4 kernels (§N15) | `docs/reports/round4/` |
 | 2026-12-24 | merge, first session and swarm | §N16, §N17 | `docs/reports/merge/handoff.md`, `integ.md`, `t1`, `t3`, `t4`, `t5`, `t8` |
 | 2026-12-25 | merge swarm 2 | §N18 | `docs/reports/merge/integ2.md`, `p16`, `p32`, `p8`, `f16`, `pack` |
+| 2026-12-26 | round 5 | §N21 | `docs/reports/round5/integ.md` first |
 
 The frame of each state is in the ledger. Paths under `swarm/` in the reports point at scratch folders that were not
 kept (`docs/reports/README.md`).
@@ -215,10 +216,10 @@ still holds, each with the section or report that has the measurement:
   stream does not wait for it. All weight uploads go through `upload()`, which waits; the test tools had the same
   fault per frame (`docs/quality-gate.md`; round v2, round 4).
 - **Timings on the development laptop drift with temperature and power**: the same graph took 8.85 ms back to back
-  and 7.62 ms with a 4 ms pause (round 4). Only interleaved runs of one session compare (CONVENTIONS §C4).
-- **Any single submission that keeps the card busy for more than about 0.6 ms loses 0.17 ms once.** Every V1 frame
-  pays it; its cause is unknown and whether it exists in game is not measured (round 3). `NR_NODES` is corrected for
-  it; per-stage numbers older than round 3 read too high.
+  and 7.62 ms with a 4 ms pause (round 4). Only interleaved runs of one session compare, and paced ones repeat (CONVENTIONS §C4).
+- **Any single submission that keeps the card busy for more than about 0.6 ms loses 0.17 ms once** (round 3; cause unknown).
+  The captured chain pays it; the graph in bands shows no sign of it (round 5, read from the spread of paced frames).
+  `NR_NODES` is corrected for it; per-stage numbers older than round 3 read too high.
 - **On Windows a full card does not refuse memory**: the driver keeps what does not fit in system memory and the
   frame takes 36 to 250 ms with the right picture. The log has a `WARNING` line for it (§N17).
 - **A value that follows `nr_set_params` cannot be a launch argument in the captured graph**: it is read from the
@@ -240,15 +241,13 @@ still holds, each with the section or report that has the measurement:
   instruction) made a kernel take 16 to 24 ms where contiguous 128-byte accesses took 4.8 ms (2026-12-22).
 - Occupancy matters once the loads are out of the way; a grid slightly larger than the number of CTA slots costs a
   whole extra wave; the card deals CTAs to its 26 SMs in a fixed round and never moves them (rounds 1 to 3).
-- Peak tensor-core rate of this card: 16 M MMA per ms measured in round 1, 14.7 to 14.9 M in round 2, the same for
-  `m16n8k32` E4M3 and `m16n8k16` FP16, so E4M3 is twice the multiply-adds per unit of time. It issues an `m16n8k8`
-  at about the cost of an `m16n8k16`, so the `sm_75` image pays twice per product here; a Turing card has its own
-  rate (round v2).
+- **One MMA in four SM clocks whatever the format** (`tools/probes/mma_rate.cu`, round 5; 14.8 M a ms at the quiet peak): f16 `m16n8k8` and
+  `m16n8k16`, s8 and E4M3 `m16n8k32`, 2:4 sparse and block-scaled FP4 `m16n8k64`; FP32 sums and FP6 take eight. So the `sm_75`
+  image pays twice per product here; a Turing card has its own rate. L2 access windows, programmatic dependent launch and
+  `cp.async` for the FP16 window weights (+1.4 ms) gain nothing (`docs/reports/round5/scout.md`).
 - The card copies at about 280 GB/s (1 GiB device copy in 7.0 to 7.7 ms, 2026-12-22).
 - The P·V accumulator of the global attention overflows FP16 at 1440p (920 tokens) unless V is stored divided by 16;
   it is, on both paths.
-- Chaining without barriers, as OpenDLSS does, gains nothing in the global stage: the gaps are 0.03 ms for 40
-  launches (round 4).
 
 ## N8. Fused kernels and the multi-architecture build (2026-12-22)
 
@@ -450,16 +449,11 @@ here as they are today. Its kernel changes (four CTAs per SM in the one-pass ker
   per-frame `residual_scale` read by every compose; no graph, weight or object is rebuilt and the cost is not
   measurable (+0.006 ms mean). Bit-identical to before without the flag and at 1.0, on every path. The default of
   the DLL and the hosts is to become 1.25 (DECISIONS §D47, to build).
-- **Run-time parameters** (`nr_set_params`, `NrParams` in `nr.h`; MODEL §M9): style, tone, structure, skin, noise,
-  blend, gains of the skips. A change uploads at most a few kilobytes on the engine's stream and rebuilds nothing.
-- **The adapter's exports** added that round, ABI number unchanged: §N1, INTEGRATION §I15.
-- **The node timer** (`nodes.cuh`, `NR_NODES`) was corrected that round (§N7, the 0.17 ms stall): per-stage tables
-  older than round 3 read 0.011 ms too high per small node and are not kept here.
+- **Run-time parameters** (`nr_set_params`, `NrParams` in `nr.h`; MODEL §M9). A change uploads a few kilobytes on the engine's stream and rebuilds nothing.
 - **Registers.** Four CTAs per SM in the one-pass kernels need at most 128 registers and 24 576 bytes of shared
   memory a CTA. After any change to those kernels or to `compose_pixel`, build with `-Xptxas -v` and check; the
   current limits per kernel are in §N15.
-- **One-term down and up linears** exist and are off (`NR_RS_ONE`): 0.04 to 0.06 ms for a gate result at the limit
-  (seven linears, ×1.03) or WORSE (all eight, ×1.075). DECISIONS §D23.
+- **One-term down and up linears** exist and are off (`NR_RS_ONE`; DECISIONS §D23).
 
 ## N13. Round v2: the V2 path (FP16) on kernels of ours, 37.6 to 18.0 ms (2026-12-23)
 
@@ -513,6 +507,7 @@ the log of machine T confirms (2 CTAs of 4 warps per SM on the six 32-channel la
 |---|---|---|---|
 | `onepass32_h`, the placements the engine picks there (other placements compile to up to 228) | 123 to 139 | 26.0 to 31.6 KB | 2 of four warps (3 on the RTX 5060) |
 | `window_pair16` 64 / 128 / 256 / 512 | 70–72 / 76–86 / 102–146 / 108–110 | 32 / 8 / 16 / 32 KB | 2 / 5 / 3–4 / 2 |
+| `window_duo16a` 128, `window_duo16b` 256 (two windows a CTA; `m16n8k16` only, §N21) | 80, 128 | 16, 32 KB | not launched there |
 | `dw16` 64 / 128 / 256 / 512 | 66–72 | 32 / 16 / 32 / 32 KB | 2 / 4 / 2 / 2 |
 | `global_dense_h` (5,1,·,1) / (6,2,·,2) | 108–110 / 188–191 | 0 / 12 KB | 16 / 5 |
 | `global_attention_h<2,3>` | 96 | 0 | 10 |
@@ -524,7 +519,8 @@ Nothing needs more than a Turing SM has, and no default shape uses the shared-me
 
 - It must be registered in `flow.cuh` **and in the access model of `tools/verify16/verify16.cpp`**
   (`sh tools/verify16/build.sh`; it must end with "no conflict in any plan" on both FP16 builds). The log must say 66
-  kernels, 23 in bands, 171 launches at 1080p.
+  kernels, 23 in bands, 171 launches at 1080p. **A band does not wait for bands far below it**: a buffer that two levels use needs a region for
+  each, even when the later one uses only its first rows.
 - `onepass32_h` has a fifth template argument (`EDGE`) and a tenth argument (`Compose32`); `dw16` a tenth (`start`).
 - The gate's FP16 check asks for the bytes of the base. A change that reorders sums is judged by
   `tools/replay/replay.py` against PyTorch (max 1 code, MSE 5e-7 with history) and stays off by default. The check
@@ -536,14 +532,8 @@ Nothing needs more than a Turing SM has, and no default shape uses the shared-me
 - **Machine A does not describe Turing or an RTX 30** (§N20). The SM75-only DLL there is `sm_75` code compiled by
   Blackwell's JIT: 100 KB of shared memory per SM (Turing: 64 KB), three CTAs where Turing holds two, another MMA
   rate, 26 SMs (Turing: 30 to 68), a larger L2. What a Turing card has answered so far: §N20.
-- `NR_G16` on in the `sm_75` image rests on reasoning (DECISIONS §D25): on machine A it gains nothing there, because
-  cuBLAS runs `m16n8k16` kernels on that card (§N7). First things to run on a Turing card: `NR_G16=0` against the
-  default, `NR_G16_ORDER=0`, `NR_V2_INFO=1`, `NR_V2_BENCH`, the geometry of §N18; `tools/bench/card.py` times them
-  (§N16).
-- The frame is above the sum of its nodes (0.5 to 1.3 ms on the SM75 image in round v2); §N15 names the parts found.
-- Two half-resolution blocks in one kernel (what `duo32_e4` is on V1) were not built: 40 960 bytes of tables a CTA
-  would leave one CTA of four warps on a Turing SM, for a bound of 0.18 ms on machine A.
-- INT8 for V2 is not started; it is the user's decision (R3).
+- `NR_G16` on in the `sm_75` image rests on reasoning (DECISIONS §D25): machine A cannot show it (§N7). The kit times it on a Turing card (§N16).
+- Two half-resolution blocks in one kernel (`duo32_e4` on V1) were not built: one CTA on a Turing SM, for a bound of 0.18 ms on machine A.
 
 ## N14. The engine's log file (2026-12-23)
 
@@ -577,17 +567,13 @@ events off. Appended to by every engine; started again past 4 MB.
   `NR_GDIAG`, the benches) is copied into the log, so `NR_PROFILE=4` or `NR_NODES=1` plus the log file is a full
   report.
 
-**Cost.** Not resolved by the interleaved bench (2026-12-23, warm, shared machine): V1 at 1080p −0.19 ± 0.16 and
-−0.06 ± 0.14 ms against the DLL without the log, the SM75-only DLL +0.01 ± 0.32 ms. Output bit-identical on both.
+**Cost.** Not resolved by the interleaved bench (2026-12-23); output bit-identical.
 
 **Not logged.** The adapter (`vodka_bridge.cpp`) writes its frame lines to stderr, which the host redirects to
 `logs\play.log.err`. The NGX layer has its own log (INTEGRATION §I19).
 
-**The first report from an RTX 2080 Ti** ("about 100 ms a frame", 2026-12-23) was the author's engine as received on
-the attention model: 78.5 ms by default, 83.8 ms with `NR_FUSED32=1`, 105.2 ms with `NR_INT8_32=1` (Nsight Systems,
-driver 610.88, 1080p; ledger). It says nothing about this project's kernels. One fact from it holds for any Turing
-work: a CTA of `fused_transform32` needs 45 056 bytes of shared memory, so a 64 KB Turing SM holds one CTA of four
-warps.
+**The first report from an RTX 2080 Ti** ("about 100 ms a frame", 2026-12-23) was the author's engine as received on the attention model (ledger); it says
+nothing about this project's kernels, but for one fact: a CTA of `fused_transform32` needs 45 056 bytes, so a Turing SM holds one of four warps.
 
 ## N15. Round 4: the V1 frame from 8.0 to 6.4 ms, bit-identical (2026-12-24)
 
@@ -598,9 +584,9 @@ bands and the rules that came with it.
 **The graph in bands** (`flow.cuh`, `NR_FLOW`, default 6). The captured graph is not a chain: kernels outside the
 global stage run as up to six bands of rows, and a band waits only for the bands that hold its input rows, so the
 SMs no longer idle at the end of every launch. `NR_FLOW=0` is the captured chain. `NR_FLOW_INFO=1` prints the bands;
-`NR_NODES=2` stamps the nodes inside the frame. `NR_FLOW_DUO=<bands>:<share>:<skew>` sets the bands of `duo32_e4`
-for measurements; `NR_FLOW_DOWN` and `NR_FLOW_UP` (bands per level, six numbers separated by `,`) are read and have
-never been run.
+`NR_NODES=2` stamps the nodes inside the frame. `NR_FLOW_DUO=<bands>:<share>:<skew>` sets the bands of `duo32_e4`;
+`NR_FLOW_DOWN` and `NR_FLOW_UP` (bands per level, six numbers separated by `,`) gained nothing in twelve settings. The first band
+ends at `NR_FLOW_END` percent of the rows (20). Rows of the decoder below the picture that nothing reads are not launched (`flow::trim`).
 
 **Switches of the round** (all on by default; all six at 0 give the engine of before, bit for bit): `NR_FLOW=6`,
 `NR_EDGE=7`, `NR_DUO=1`, `NR_LEVEL=8`, `NR_DWB=3`, `NR_GLOBAL_TEAMS=3` (§N19).
@@ -609,42 +595,32 @@ never been run.
 
 - `flow.cuh` knows the kernels by name and argument position. A new or changed kernel must be registered there (rows
   read, first row, how a band is launched); an unknown one is launched whole, which is correct and slower. **The log
-  must say 62 kernels, 17 in bands, 142 launches at 1080p.**
-- Then run the race checker with its access model updated. For the FP16 graph that is `tools/verify16` (§N13). The
-  V1 checker of round 4, `verify.cpp`, was a scratch file and is not tracked (`docs/reports/round4/integ.md`
-  describes it; a local copy of the `narrow` track's is `swarm/r4/narrow/probe/verify.cpp`).
+  must say 62 kernels, 17 in bands, 140 launches at 1080p.**
+- Then run the race checker with its access model updated in the same commit: `tools/verify8` for V1, `tools/verify16` for the FP16 graph
+  (§N13). A kernel missing in the lists of names of `bands.h` and `flow.h` is planned whole; both checkers now fail on it.
 - `level_e4`'s CTAs wait for each other on counters inside a cooperative launch, with a watchdog of about 0.1 s a
   launch. `NR_LEVEL=0` removes it for 0.07 to 0.10 ms, same picture. The watchdog has never been seen firing inside
   the engine.
 - Registers: `duo32_e4` at most 168, `first32_e4` and `last32_e4` 128, `dw_b` 127 (`-Xptxas -v`, §N12).
 
-**Between the nodes and the frame.** Of the 0.5 to 0.8 ms between the sum of the nodes and the V1 frame, 0.17 ms are
-the stall of §N7 and 0.18 ms cold memory; the rest reads as the power limit (§N7). Instruction-cache misses are
-refuted. DRAM does not bound the 32-channel kernels: what is left in them is instruction count.
+**Between the nodes and the frame**: nothing is left when the card is not saturated; the paced banded frame is at the sum of its nodes. The 0.8 to 1.1
+ms more back to back come with the laptop's power limit (round 5, `meas.md`). DRAM does not bound the 32-channel kernels.
 
 **Open: an engine is now and then created slightly different.** 1 of 145 fresh processes of the engine of before
 round 4 gave another picture in every frame (at most 39 codes, MSE 1.6e-5). The upload fault of §N7 may be the cause;
 0 of 120 with the fix does not prove it. An earlier DLL was also not run-to-run deterministic at 320×192 on the smoke
 sequence (round 1). Next step: a checksum of every device allocation at the end of `initialize`.
 
-**Not merged.** `prune` (`prune.md`, `narrow.md`): `first`, `encoder.0.*` and `last` in 16 channels with refitted
-weights, 5.45 ms on the round-4 engine (−0.70 ms); it changes the network, the full gate says WORSE on the synthetic
-set (×1.24) and the six sets of real pictures pass at ×0.34 to ×0.66. Its port into this engine, off, is to build
-(DECISIONS §D46, §O20). `quant` (`quant.md`): a retrained narrower network, WORSE on three sets, not pursued.
+**Not merged**: `quant` (`quant.md`), a retrained narrower network, WORSE on three sets. `prune`'s 16-channel ends: §N21.
 
 ## N16. First engine changes of the merge with nr-dropin (2026-12-24)
 
 DECISIONS §D28 to §D30. Four things, all current:
 
-- **`NR_PADDING=small`** (read once, at creation; off by default because it changes the picture a little). The
-  picture is rounded up to 64 both ways instead of the network's own rule (64 or 128): 1920×1088 instead of
-  1920×1152 at 1080p, as nr-dropin's `padding = small`. Sizes whose rule already gives 64 (720p, 1440p) do not
-  change. Measured 2026-12-24 (`ab.py 40`, each against the same DLL without it): V1 −0.306 ± 0.086 ms, FP16
-  `m16n8k16` −0.485 ± 0.101 ms, SM75-only DLL −0.486 ± 0.053 ms; in a later run the same day on the joined engine it
-  was worth 0.12 to 0.18 ms on V1 (ledger). Less than the 5.6 % of rows left out: at 34, 68 and 136 rows the window
-  levels launch as many windows as at 36, 72 and 144. Quality, quick gate against the FP16 output at the network's
-  own size: MSE ×1.05 and ×1.03 on the two sequences, ×1.06 on the six frames (the rule's WORSE by a hair); 1.5e-5 to
-  2.0e-5 away from the FP8 output at the own size; FP16 against FP16 4.5e-6 (53 dB). On machine T: §N20.
+- **`NR_PADDING=small`** (read once, at creation; off by default because it changes the picture a little). The picture is rounded up to 64 both
+  ways instead of the network's own rule (64 or 128): 1920×1088 instead of 1920×1152 at 1080p, as nr-dropin's `padding = small`. Sizes whose rule
+  already gives 64 (720p, 1440p) do not change. The gain is less than the 5.6 % of rows left out: at 34, 68 and 136 rows the window levels launch
+  as many windows as at 36, 72 and 144. Gain and gate: §N21; on machine T: §N20.
 - **A `.qcal` without tensors.** The term counts of the file's header are taken whether it carries tensors or not.
   With none, the weights are packed as they are, one E4M3 term where the header says so: that is how weights trained
   for FP8 run (`dropin_qat_v5.fp16`; `tools/dropin_pack.py` writes the file; QUANTIZATION §Q9, DECISIONS §D29).
@@ -653,23 +629,15 @@ DECISIONS §D28 to §D30. Four things, all current:
   (`NR_GENERIC=1`, `NR_G16=0`, `NR_MID16=0`, the attention model) fails at creation with a message that names the
   two files when they are missing. `NR_BLAS_EAGER=1` creates cuBLAS at creation as before. A DLL built with
   `-NoCublas` (`NR_NO_CUBLAS`, the one-file DLL) refuses those paths.
-- **The tester's script, `tools/bench/card.py`** (standard library only; DECISIONS §O22): a fresh process per
-  setting, a warm-up run that is not reported, the default setting again at the end; for the FP16 path also
-  `NR_G16_ORDER=0`, `NR_MID16=15` and `7`, `NR_V2_ONEPASS=0`, `NR_NODES=1`, `NR_V2_BENCH`, and since merge swarm 2
-  the `ptx*`, `*flow0` and geometry runs (§N18). One file comes back, `card_result.txt`, with no folder name in it.
-- **The whole test of a card, `tools/card_test.py`** (2026-12-25; any RTX card, no game): reads the card and runs
-  `selftest.py`, `card.py` at 1080p (the FP16 list on an FP16 card; default, small, half, `NR_FP16=1` and the kernel
-  table on an FP8 card), the FP8-trained weights when `model_fp8.fp16` is there,
-  `tune_card.py` (on an FP8 card the engine's switches only) and the default against the plan. One file comes back,
-  `card_test_result.txt`: a summary, then every step's file with the engine's logs. `--quick` leaves the tuner out.
-  Everything at 1080p, the one frame cards are compared on (user, 2026-12-25); `--sizes` adds others.
-  `sh tools/make_kit.sh --cards` makes `native/out/kit_cards.zip` (139 MB) around it with the released one-file DLL
-  as `compact-nr.dll`: the model is inside, so the scripts ask for no weights file (one beside the DLL wins). Since
-  the build of 2026-12-25, 23:47 (`plan_build` `2026-12-25c`) that DLL holds the 128 variants of the RTX 20 pack
-  (`NR_PTX_VARIANTS`, README), so a plan's kernel choices run in it; a choice it does not hold runs the default, with
-  a log line. They are `sm_75` kernels, asked for by the `sm_75` image only: the test searches them on an RTX 20 and
-  nowhere else. The DLL's `sm_75` and `sm_80` images have not run on their cards. The pre-release carries the test
-  as the folder `card-test` of its one package (`loader\package.ps1`), run on the DLL of `mods`: 7.3 minutes on A. Machine A, with three more sizes: 8.2 minutes, the tuner's plan `NR_FLOW_DUO=2:100:0` (ledger).
+- **The tester's script, `tools/bench/card.py`** (standard library only; DECISIONS §O22): a fresh process per setting, a warm-up run that is not
+  reported, the default again behind the eighth run and at the end, the settings in the order of §N21's stand-in, a table of every kernel; the file
+  `card_result.txt` is written after every run and holds no folder name.
+- **The whole test of a card, `tools/card_test.py`** (any RTX card, no game): `selftest.py`, `card.py` at 1080p, the FP8-trained weights
+  when `model_fp8.fp16` is there, `tune_card.py`, and the default against the plan; one file comes back, `card_test_result.txt`. `--quick`
+  leaves the tuner out, `--sizes` adds sizes to the one cards are compared on (1080p; user, 2026-12-25). `sh tools/make_kit.sh --cards` makes
+  `native/out/kit_cards.zip` around it with the one-file DLL as `compact-nr.dll`, which holds the 128 `sm_75` variants of the RTX 20 pack
+  (`NR_PTX_VARIANTS`): the test searches them on an RTX 20 and nowhere else. The pre-release carries it as the folder `card-test`
+  (`loader\package.ps1`).
 
 ## N17. The merge swarm joined: the FP16 path in bands, nr-dropin's kernels in the engine, the plan file, the options, one file (2026-12-24)
 
@@ -694,11 +662,8 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
 ### The plan file and the tuners
 
 - The engine reads `compact_nr.plan` beside the DLL when it is created (`NR_PLAN=<file>`; `NR_PLAN=0`: none;
-  `native/plan.cuh`). `NR_X=v` lines are taken **where the environment does not set the switch, and only for the
-  switches of a fixed list with a value in its range**: `NR_FLOW`, `NR_FLOW_DUO`, `NR_FLOW_DOWN`, `NR_FLOW_UP`,
-  `NR_LEVEL`, `NR_DWB`, `NR_GLOBAL_TEAMS`, `NR_GLOBAL_JOBS`, `NR_DUO`, `NR_EDGE` (0 to 7), `NR_ONEPASS_BAND` on V1;
-  `NR_G16_ORDER`, `NR_G16_JOBS`, `NR_MID16` (15 or 31), `NR_V2_BAND`, `NR_V2_PLACE`, `NR_V2_SHAPE`, `NR_V2_FLOW` (0 to
-  16), `NR_V2_EDGE` (0 to 3) and the geometry switches of §N18 on the FP16 path.
+  `native/plan.cuh`). `NR_X=v` lines are taken **where the environment does not set the switch, and only for the switches marked P in §N19 (the list
+  `allowed`) with a value in its range**.
 - `card = <name>` binds the file to a card, `[<width>x<height>]` a section to an output size, `build = <text>` to an
   engine build: an engine whose `nrplan::plan_build` (`nr_plan_build()`) is another does not use the file.
   `ptx.<family>.<M>x<N>x<K>=<kernel>` chooses a variant embedded in the DLL (`Engine::ptx_pick`), also an attention
@@ -709,29 +674,23 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
 - Rules: a switch goes into `plan.cuh`'s list `allowed` only if every value in its range gives the same output bit
   for bit; it is then read through `plan_.env()`. Whoever changes the meaning, default or range of a switch of
   `allowed`, or the names of the embedded variants, changes `plan_build`.
-- **Tuners.** `tools/tune_engine.py` searches the list on the whole frame (default and candidate in one process, the
-  first six frames must be the same bytes, the order swapped every cycle). `tools/ptx/tune_ptx.py` does the same for
-  nr-dropin's kernels from a pack of candidate texts that `tools/ptx/candidates.py` makes with ptxas (14 families,
-  390 texts on 2026-12-24). Both need only Python's standard library and the display driver; `tools/tune_card.py`
-  runs both on a tester's machine.
-- Machine A: **no setting of this engine's switches beats the defaults on any of the three paths; no plan ships.**
-  nr-dropin's products do have better tiles here: with `NR_PTX=7` on the SM75-only DLL a plan of four kernel choices
-  takes that stage from +1.2 ms above the default to +0.4 ms; `w4_r128` takes 0.035 ± 0.011 ms off an `NR_PTX=2`
-  frame (one run, 2026-12-25).
-- The DLL is to tune itself, with plans per card family inside it and then a search on the player's card (DECISIONS
-  §D45; not built).
+- `sms = <n>` and `driver = <version>` bind a plan to the SM count and the display driver. **A plan in memory**: `nr_create_ex` (`nr.h`) takes the
+  text of a plan in place of the file; `nr_plan_used` says what was taken. One DLL makes any number of engines with different plans.
+- **Tuners.** `tools/tune_engine.py` races the settings of the list against the default on paced frames, bytes first, and writes a plan only when
+  data that selected nothing pass its rule (its head). `tools/ptx/tune_ptx.py` tunes nr-dropin's kernels from a pack of candidate texts that
+  `tools/ptx/candidates.py` makes. Both need only Python's standard library and the display driver; `tools/tune_card.py` runs both on a tester's machine.
+- Machine A, joined engine, 2026-12-26 (`docs/reports/round5/tune-run.md`), same bytes. 1080p: V1 and `m16n8k16` have no setting that passes the rule; SM75 on A gains 0.13 ms with
+  `NR_V2_ROWS=8`, `NR_V2_ROWS_CTAS=1`. 1280×720: `m16n8k16` gains 0.11 ms with `NR_V2_ROWS=12`. **No plan ships**: machine A runs V1.
+- **The DLL tunes itself** (DECISIONS §D45, step 2): a prototype, off (`NR_SELFTUNE=1`, `ngx/src/selftune.h`). A second engine beside the running one
+  (1.16 GB more at 1080p) is checked and timed on one frame in eight. Two pictures come late at each creation; never run beside a game (`docs/reports/round5/selftune.md`).
 
 ### Options, all off by default in the development builds
 
-- **`NR_RESOLUTION=half`** (`halfres.cuh`; read at creation): the network on half the width and height, between
-  `half_features` (the mean of 2×2 pixels of the picture and of its warped history) and `half_compose` (the head
-  enlarged bilinearly, then the compose per picture pixel); history, warp and blend at the picture's size. V1 2.85 to
-  2.90 ms at 1080p (from 6.1), FP16 `m16n8k16` 4.7 to 4.8 ms, the SM75-only DLL on A 6.6 to 6.7 ms
-  (2026-12-24); 526 MiB less card memory. **Gate: FAIL by the synthetic set, WORSE elsewhere**; 35 to 36 dB from the
-  full-resolution picture, no fine grain in the enlarged change, error flicker 2.7 against 1.5 to 1.8 codes. Not
-  below 640×360. The log: "63 kernels, 16 of them in up to 6 bands of rows: 137 launches". Stills:
-  `native/out/examples_halfres/`. It stays a hidden option, with no setting in a host and no rung in the chain
-  (DECISIONS §D44); `verify16` has not been run at half resolution.
+- **`NR_RESOLUTION=half`** (`halfres.cuh`; read at creation): the network on half the width and height, between `half_features` (the mean of 2×2
+  pixels) and `half_compose` (the head enlarged bilinearly); history, warp and blend at the picture's size. V1 2.85 to 2.90 ms at 1080p, FP16 `m16n8k16`
+  4.7 to 4.8 (2026-12-24); 526 MiB less card memory. **Gate: FAIL by the synthetic set, WORSE elsewhere**, 35 to 36 dB from the full-resolution picture. Not
+  below 640×360. The log: "63 kernels, 16 of them in up to 6 bands of rows". A hidden option, with no setting in a host and no rung in
+  the chain (DECISIONS §D44); `verify16` has not been run at half resolution.
 - **`NR_FALLBACK=1`** (`fallback.cuh`; `2`: each path also at half resolution): creation falls from the card's best
   path to the FP16 path to an engine without a network whose every frame is a device copy of the input; a frame that
   throws ends in a copy and `nr_enqueue` returns 0. `nr_path()` names what runs ("none: ..." for the last rung); the
@@ -776,30 +735,16 @@ both sequences, both FP16 builds), not the default's bytes.
 
 | `NR_PTX` | On nr-dropin's kernels | `m16n8k16`, paired (ms) | SM75-only DLL on A, paired (ms) |
 |---|---|---|---|
-| 8 | 256 channels | +0.381, +0.369, +0.355 | +0.261, +0.281, +0.286 |
 | 16 | 128 | +0.397, +0.401, +0.398 | +1.017, +1.049, +1.050 |
 | 32 | 64 | +0.333, +0.336, +0.321 | +0.490, +0.529, +0.506 |
-| 60 | 512 to 64 | +0.562, +0.569, +0.583 | +1.184, +1.192, +1.161 |
-| 63 | 512 to 64 and the global blocks | +0.747, +0.757, +0.784 | +2.466, +2.507, +2.487 |
 | 64 | 32 channels, half resolution | +0.810, +0.798, +0.790 | +0.933, +0.957, +0.966 |
 | 128 | `first`, `last` | +0.956, +0.942, +0.950 | +1.469, +1.478, +1.469 |
-| 96 | 64 channels and the half-resolution blocks | +0.882, +0.896, +0.881 | +1.270, +1.258, +1.261 |
-| 192 | every 32-channel block | +1.517, +1.496, +1.527 | +2.087, +2.114, +2.099 |
-| 252 | all but the global blocks | +1.973, +1.984, +1.972 | +3.193, +3.219, +2.592 |
 | 255 | **every block** | +2.188, +2.178, +2.167 | +4.461, +4.514, +4.522 |
-| 60, `NR_V2_FLOW=0` on both sides | the kernels alone | −0.151, −0.149, −0.144 | +0.455, +0.434, +0.423 |
 | 255, `NR_V2_FLOW=0` on both sides | | +1.171, +1.170, +1.170 | +3.276, +2.696, +2.685 |
 
-- `NR_PTX=255` takes 13.15 to 13.18 ms (`m16n8k16`) and 20.31 to 20.36 ms (`m16n8k8`); nr-dropin's own DLL took 13.6
-  and 20.4 ms on this card the day before (not the same session). In the `sm_75` image the runs of 252 and 255 fall
-  into two groups 0.6 ms apart (one engine creation or another; cause not looked for).
-- Bits 1, 2 and 4 alone, measured 2026-12-24: nr-dropin's global stage is slower than ours (2.90 against 2.65 ms by
-  the nodes; +0.23 ms on the `m16n8k16` frame, +1.2 to +1.4 ms on the SM75-only DLL's); its 512-channel level is
-  faster by the nodes (0.89 against 1.05 ms).
-- **Why every bit loses on this card**: a PTX kernel is `OTHER` to `flow.cuh`, launched whole, so a stage on
-  nr-dropin's kernels leaves the bands of `NR_V2_FLOW` and cuts its neighbours' chain. By the nodes its kernels are
-  faster at 512 and 256 channels (0.17 to 0.22 ms each) and slower at 128, 64 and 32 (`p16.md`, `p32.md`). As chains
-  of whole kernels the comparison is the last two rows of the table.
+- nr-dropin's global stage is slower than ours by the nodes (2.90 against 2.65 ms), its 512 and 256-channel levels are faster.
+- **Why every bit lost on this card**: a PTX kernel was launched whole, so a stage on them left the bands of `NR_V2_FLOW`. Since round 5
+  bits 4 and 8 run in the bands and gain (§N21; the table is from before); bits 16 to 128 are slower by the nodes too.
 - **No conversion at any boundary.** From 64 channels up both engines keep the state in natural order; a 32-channel
   state differs by a permutation of the channels, which goes into the weights on the host (`ptx32::Order`). Bit 32
   puts level 0 in natural order and writes no pooled field; bit 64 does the same from its side; the two agree when
@@ -827,16 +772,9 @@ variant helps `NR_PTX8=1`.
 | `NR_V2_ROWS` | mask, 8 = 512 channels, 4 = 256 | a window block as `window_front16` + `window_back16`, whose CTAs own row tiles, not windows: any number of CTAs |
 | `NR_V2_ROWS_CTAS=a:b` | 0 to 64, 0 = automatic | CTAs per SM of those kernels at 512 and 256 channels |
 
-The lists are separated by `:`. Written for a card the default launches do not fill: on 68 SMs `global_jobs` finds
-no table for contract and project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs. On
-machine A (26 SMs) none of them gains (paired, ms, three runs):
-
-| Setting | `m16n8k16` | SM75-only DLL on A |
-|---|---|---|
-| `NR_V2_ROWS=12` | +0.205, +0.189, +0.200 | +0.109, +0.144, +0.142 |
-| `NR_V2_ROWS=8` | +0.137, +0.129, +0.139 | +0.149, +0.196, +0.233 |
-| `NR_G16_CUT=0:4:0:4` | +0.018, +0.014, +0.004 | +0.013, +0.019, +0.043 |
-| `NR_G16_ATT=1:1` | +0.074, +0.092, +0.062 | −0.002, +0.020, +0.029 |
+The lists are separated by `:`. Written for a card the default launches do not fill: on 68 SMs `global_jobs` finds no table for contract and
+project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs. On machine A (26 SMs) none of them gains at 1080p
+(`NR_V2_ROWS=12` +0.2 ms on `m16n8k16`, +0.1 on the SM75-only DLL; the others 0 to +0.2; `integ2.md`).
 
 The plan may set all of them; `tune_engine.py` searches three; the kit times seven settings (`cut2`, `cut3`, `cut4`,
 `att11`, `att12`, `tiles8`, `tiles12`). They are run-time switches, not a new default (DECISIONS §D40).
@@ -853,13 +791,6 @@ The plan may set all of them; `tune_engine.py` searches three; the kit times sev
   a change of this engine's fragment order must change `ptx32::fragment_channel` with it.
 - A stage on nr-dropin's FP8 kernels keeps tensors and E4M3 weight bytes of its own (`ptx8_bytes`) and meets this
   engine where values are plain (FP16 state, unscaled E4M3 state).
-
-### Not done
-
-PTX kernels inside the bands (`p16.md`, "What remains": products, `ffn_expmid` and `down_row` need only shifted
-pointers, the kernels with a vertical reach a change to a generator); nr-dropin's FP8 path below 512 channels; tuner
-families for the row kernels and the 32-channel kernels of the `sm_75` path; a memory reading of `NR_PTX=255` (80 MB
-of temporaries for bits 8 to 32, computed). Where the merge continues: `docs/reports/merge/handoff.md`.
 
 ## N19. Switches
 
@@ -878,6 +809,8 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_GLOBAL_CALIB_OUT=path` with `NR_STATS=1` | off | Write a `.gcal` | §N11 |
 | `NR_LOG=<file>`, `NR_LOG=0` | `compact_nr.log` beside the DLL | The log file, or none | §N14 |
 | `NR_PLAN=<file>`, `NR_PLAN=0` | `compact_nr.plan` beside the DLL | The plan file, or none | §N17 |
+| `NR_NARROW=<file>`, `NR_NARROW=0` | `<weights>.narrow` when it exists | **Another network**: the ends in 16 channels, V1 and V2; or never. `NR_NARROW_BAND=<rows>`: rows per CTA | §N21 |
+| `NR_SELFTUNE=1` | off | NGX layer: the search of a plan while frames run; `NR_SELFTUNE_STORE=<folder>`; `_DEFAULT`, `_MARGIN_MB`, `_PAIRS`, `_PLANS`, `_WAIT`: `ngx/src/selftune.cpp` | §N17 |
 | `NR_PADDING=small` | off | Working size rounded up to 64 both ways; changes the picture a little | §N16 |
 | `NR_RESOLUTION=half` | off | The network at half resolution; hidden option | §N17 |
 | `NR_FALLBACK=1`, `2` | off; 1 in the one-file DLL (DECISIONS §D43) | The fallback chain; 2: each path also at half resolution | §N17 |
@@ -892,7 +825,9 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_FP8_TERMS` | 1; the `.qcal` header's count when the file is used | 0: one E4M3 term per weight everywhere. 1: two terms in `first`, `encoder.0.*`, `decoder.0.*`. 2: also `last` and the 64-channel level. 3: everywhere | §N9 |
 | `NR_FP8_MIN=64` | 32 | The 32-channel blocks run the FP16 kernels; FP8 from 64 channels up | §N9 |
 | `NR_FLOW` **P** | 6 | Bands of rows per kernel; 0: the captured chain | §N15 |
-| `NR_FLOW_DUO` **P**, `NR_FLOW_DOWN` **P**, `NR_FLOW_UP` **P** | — | `<bands>:<share>:<skew>` for `duo32_e4`; bands per level (six numbers; never run) | §N15 |
+| `NR_FLOW_DUO` **P**, `NR_FLOW_DOWN` **P**, `NR_FLOW_UP` **P** | — | `<bands>:<share>:<skew>` for `duo32_e4`; bands per level (six numbers) | §N15 |
+| `NR_FLOW_END` **P** (5 to 90) | 20 | End of the first band of a run of kernels, percent | §N15 |
+| `NR_NARROW_LATE=0`, `NR_NARROW_PAIR=0` **P** | 1, 1 | With a `.narrow` file: only the early blocks in 16 channels (another picture); the narrow encoder as two launches | §N21 |
 | `NR_EDGE` **P** (0 to 7) | 7 | 1 the warp and feature build on `feat32.cuh`, 2 `first` as `first32_e4`, 4 `last` with the compose as `last32_e4`. 8 (not in the plan): approximate noise and an FP16 warp, not bit-identical, no measurable gain | §N15 |
 | `NR_DUO` **P** | 1 | The four half-resolution blocks as two launches of `duo32_e4`; 0: four of `onepass32_e4` | §N15 |
 | `NR_LEVEL` **P** | 8 | Levels on `level.cuh`: 8 the 512-channel level, 4 the 256-channel level (slower here); +16 only the encoder, +32 only the decoder; 0: `window_pair_e4` and `dw_g` | §N15 |
@@ -934,7 +869,11 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_V2_FLOW` **P** (0 to 16) | 6 | Bands of rows; 0: the captured chain. `NR_V2_FLOW_ROWS` (80), `NR_V2_FLOW_FIRST` (0.3) | §N13 |
 | `NR_V2_PLACE` **P**, `NR_V2_BAND` **P** | per launch | Fix the weight placement (0 shared memory, 1 expand in registers, 2 value in registers) or the rows per CTA of the 32-channel kernels | §N13 |
 | `NR_V2_SHAPE` **P** | — | `<mode>.<order>.<rows>:<place>.<band>;...`: weight place and rows per CTA of single 32-channel launches | §N13 |
-| `NR_PTX` (mask) | 0 | nr-dropin's FP16 kernels, 1 to 128; 255: every block. Not the default's bytes | §N18 |
+| `NR_V2_TWO` (mask) **P** (0 to 6) | 6 with `m16n8k16`, 0 with `m16n8k8` | Two windows a CTA at 128 (2) and 256 (4) channels; same picture | §N21 |
+| `NR_V2_WIDE` (mask) **P** (0 to 3) | 0 | Shapes for a 64 KB SM: 1 half-resolution blocks in CTAs of eight warps, 2 three CTAs of four; same picture | §N21 |
+| `NR_V2_NARROW` (mask) **P** (0 to 3) | 3 | With a `.narrow` file: 1 the encoder in one launch, 2 `first` without a feature field; same picture | §N21 |
+| `NR_PTX` (mask) | 0 | nr-dropin's FP16 kernels, 1 to 128; 255: every block. Not the default's bytes | §N18, §N21 |
+| `NR_PTX_FOLD`, `NR_PTX_FLOW` | 1 with `m16n8k8`, 0 with `m16n8k16`; 0 | With `NR_PTX` 4 or 8: the encoder's expand through `expand × down` (another rounding); bands of these kernels (0 as the others, 1 whole) | §N21 |
 | `NR_PTX_PICK="<family>=<kernel>,..."` | — | Name an embedded variant by hand | §N17 |
 
 ### The author's and the first kernels
@@ -953,6 +892,8 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_PROFILE=n` | Per-stage profile at creation (§N5) |
 | `NR_NODES=1`, `NR_NODES=2`, `NR_NODES_ONLY=text` | Time of every graph node; nodes stamped inside the frame; only the nodes whose kernel name contains the text are timed. `NR_NODES_REPEAT=n`: timed launches per chain (5). The state buffers hold garbage afterwards |
 | `NR_GDIAG=<mask>` | Diagnostics of the global stage built from the captured graph (`gdiag.cuh` lists the bits; `NR_GDIAG_REPEAT`) |
+| `NR_VARIANTS=<list>`, `NR_VARIANTS_MODE` (`apply`, `bench`, `frame`), `_CYCLES`, `_MS` | Other machine code for single kernels, timed alone or inside the chain (`tools/bench/variants.py`; no picture may be taken from `bench`) |
+| `NR_V2_FIXED=0` **P** | The general 32-channel kernels in the FP16 frame instead of those with the launch fixed at compile time; same picture |
 | `NR_STATS=1` | Activation magnitudes per stage, old FP16 kernels and the staged global kernels |
 | `NR_FLOW_INFO=1`, `NR_V2_INFO=1` | Print the bands; print grid, placement and CTAs per SM of each FP16 one-pass launch |
 | `NR_V2_BENCH="place.warps.band.pad;..."` | The six FP16 one-pass launches of a frame alone, for each configuration (`NR_V2_BENCH_REPEAT`, 20) |
@@ -970,38 +911,65 @@ compile-time flags `-DNR_V2_ABLATE`, `-DNR_G16_PROBE`, `-DNR_P16_<C>`, `-DNR_D16
 
 ## N20. Current timings, and what has never been measured
 
-The ledger has every row with its full conditions; this is the state of 2026-12-25. Machine A, DWConv model with
-`.qcal` and `.gcal`, 1920×1080, no switch set, the frame on the card (network with warp, features and compose).
+The ledger has every row with its full conditions. Machine A, DWConv model with `.qcal` and `.gcal`, 1920×1080, no switch set, the frame on the card
+(network with warp, features and compose). **Absolute times: the quiet machine of 2026-12-25, before round 5. Round 5: paired differences** of 2026-12-26, the
+laptop in use and slower (`docs/measurements/2026-12-27.md`).
 
-| Path | Frame | Method and date |
-|---|---|---|
-| V1, FP8 (four-image DLL, `sm_120` image) | 6.060, 6.084, 6.074 ms | `ab.py 120`, three runs, quiet machine, card 40 to 58 °C, 2026-12-25; full gate PASS |
-| V2, FP16 `m16n8k16` (`NR_FP16=1`, `sm_120` image) | 10.997, 11.038, 10.999 ms | same |
-| V2, FP16 `m16n8k8` (SM75-only DLL with `NR_ALLOW_NEWER_SM=1`) | 15.850, 15.862, 15.850 ms | same; says nothing about a Turing card |
-| V1 in the game, Vodka fork, two-file build | 6.02 to 6.06 ms (means per thousand frames) | the engine's log, 16000 frames with history, vectors 1280×720, 2026-12-25 |
-| V1 in the game, Vodka fork, one-file DLL | 6.03 to 6.09 ms | the engine's log, 5000 frames, 2026-12-25 (INTEGRATION §I19) |
+| Path | Before round 5, quiet machine | Round 5 against it, paced / back to back | With a `.narrow` file (another network) |
+|---|---|---|---|
+| V1, FP8 (four-image DLL, `sm_120` image) | 6.060, 6.084, 6.074 ms | **−0.10** (three runs of 100 rounds) / −0.05 to −0.10 ms | −0.82 to −1.02 ms |
+| V2, `m16n8k16` (`NR_FP16=1`, `sm_120` image) | 10.997, 11.038, 10.999 ms | **−0.37 to −0.45** / −0.31 to −0.44 ms | −1.93 to −2.11 ms |
+| V2, `m16n8k8` (SM75-only DLL, SM75 on A; says nothing about a Turing card) | 15.850, 15.862, 15.850 ms | −0.02 to −0.08 ms (longer than the period in four of five runs: not paced) / nothing | −2.22 to −2.71 ms |
 
-The target is 8 ms (AGENTS.md §1): V1 meets it; V2 does not on this card.
+**These gains are the `sm_120` image's.** Without its tuning (`regs.cuh`, §N21) the `sm_89` image gains about 0.06 ms on V1 and the `sm_80` image about 0.2 on `m16n8k16`, each run on machine A for the
+first time, with the base's bytes. What an RTX 30 or 40 gains is not known.
+
+In the game (Vodka fork, 2026-12-25, before round 5): V1 6.02 to 6.09 ms by the engine's log. The target is 8 ms (AGENTS.md §1): V1 meets it, V2 does not on this card.
 
 Other sizes and cards, latest readings:
 
 | What | Value | Date and conditions |
 |---|---|---|
-| V1 at 1280×720 | 3.670, 3.585, 3.588 ms | 2026-12-24, round-4 sources, development build (`sm_120` image) |
-| V1 at 2560×1440 | 11.231, 11.229, 10.620 ms | same |
+| 1280×720, round 5 against before | V1 −0.01 to −0.03 ms (3.4 to 3.8 ms); **`m16n8k16` 0 to +0.07 ms** (5.7 to 6.3 ms) | 2026-12-26; one register limit (§N21) |
+| 2560×1440, the same | V1 −0.07 paced, −0.01 to −0.04 back to back (10.5 to 12.4 ms); `m16n8k16` −0.39 to −0.56 (18.3 to 21.2 ms) | same |
 | V1 at 4K | 28.2 ms | 2026-12-22, the engine of round 2; not measured since |
-| FP16 at 720p / 1440p | 6.48 / 21.16 ms (`m16n8k16`), 9.36 / 31.02 ms (SM75-only DLL on A) | 2026-12-23, round v2, before the bands of §N13 |
-| **Machine T** (RTX 2080 Ti, 68 SMs), FP16 `m16n8k8`, 1080p | 10.242 ms, again 10.279 ms; 9.953 ms with `NR_PADDING=small` | 2026-12-24, `tools/bench/card.py`, the kit's SM75-only DLL (round v2's kernels and the first merge changes, before the bands). The frame only: no per-kernel time, no variant. nr-dropin on that card: 9.24 ms, 8.70 ms with its autotuner's plan (the tester's notes); the bar is about 8 ms (DECISIONS §D30, §O22) |
+| **Machine T** (RTX 2080 Ti, 68 SMs), FP16 `m16n8k8`, 1080p | 10.242 ms, again 10.279 ms; 9.953 ms with `NR_PADDING=small` | 2026-12-24, `tools/bench/card.py`, the kit's SM75-only DLL (round v2's kernels, before the bands), the frame only. nr-dropin there: 9.24 ms, tuned 8.70 (the tester's notes); the bar is about 8 ms (DECISIONS §D30, §O22) |
 | **Machine U** (RTX 3060 12 GB, 28 SMs), FP16 `m16n8k16`, `sm_80` image, 1080p | 15.481, again 15.511 ms; 14.958 ms with `NR_PADDING=small` | 2026-12-26, `card_test.py --quick`, the released one-file DLL, no tuner; per stage: [note](measurements/2026-12-26.md) |
-| Options | §N16 (small padding), §N17 (half resolution), §N18 (`NR_PTX`, `NR_PTX8`, geometry) | |
 
 **Never measured or never run**
 
-- On a Turing card: anything since the bands and the 16-byte feature pixel of §N13, any per-kernel time, the
-  variants of the kit, the plan and the tuners, nr-dropin's kernels inside this engine, the launch geometry of §N18.
-- An RTX 40 (`sm_89` image), an AMD card, the `sm_75` image of the four-image DLL on its card. On an RTX 30: the variants, the tuner, a game.
-- In the game: only V1 on machine A in the Vodka fork. Not the FP16 path, not LarpMoreBetter with this engine, not
-  half resolution, not the fallback chain, no comparison with the network off on that day.
-- 4K on any engine since round 2; the watchdog of `level_e4` firing; `verify16` at half resolution; card memory
-  with `NR_PTX=255`.
-- Whether the 0.17 ms stall of §N7 exists in game.
+- On a Turing card: anything since the bands of §N13, any per-kernel time, the plan and the tuners, nr-dropin's kernels inside this engine, the launch
+  geometry of §N18, round 5.
+- On an RTX 30: the variants, the tuner, a game, round 5 (`sm_80` image; two windows a CTA are on there unmeasured). An RTX 40 (`sm_89` image), an AMD card.
+- In a game: nothing of round 5; not the FP16 path, not half resolution, not the fallback chain.
+- 4K on any engine since round 2; the watchdog of `level_e4` firing; `verify16` at half resolution; card memory with `NR_PTX=255`.
+
+## N21. Round 5: kernels, bands and the narrow ends joined (2026-12-26)
+
+Reports: `docs/reports/round5/integ.md` first. **With no switch and no `.narrow` file the three paths give the bytes of the engine of before**; timings §N20.
+
+**On by default, bit-identical**
+
+- V1: two changes to the bands (§N15).
+- FP16: the frame's launches of `onepass32_h` are fixed at compile time (EDGE 1, 3, 9; `NR_V2_FIXED=0` the general ones). With `m16n8k16`, two windows a CTA at 128
+  and 256 channels (`window_duo16a`, `window_duo16b`; `NR_V2_TWO`): a weight leaves the L2 for eight row tiles instead of four. It is on for an RTX 30 too, where
+  nothing was measured; with `m16n8k8` it is slower and off.
+- `sm_120` image only: register limits, and streaming hints on `dw16`'s stores and loads at 64 channels (`regs.cuh`). **A limit belongs to the exact instantiation it was measured on**: an
+  explicit specialization, never the template (it would hold for every instantiation). After a change to such a kernel they are searched again. **And to the size**: the limit on
+  `global_dense_h<5,1,0,1>` gains 0.06 to 0.17 ms at 1080p on `m16n8k16` and loses 0.10 to 0.12 at 1280×720, that size's whole loss. No switch turns it off; `NR_V2_ROWS=12` more than makes up for it there.
+- **Variants of a kernel are timed inside the captured chain** (`NR_VARIANTS_MODE=frame`), never as copies of the kernel alone: alone `-O1` looked 5 to 8 % faster on
+  two kernels that it makes 20 % slower in the frame. The choice is then decided on the frame: two limits of `window_pair16<512>` gain 0.14 ms in the chain and nothing in the bands.
+
+**Off, the user decides**
+
+- **The 16-channel ends** (DECISIONS §D46, §O20), both paths: `first`, `encoder.0.*` and `last` in a state of 16 channels with refitted weights from a `.narrow` file (`narrow_file.cuh`:
+  round 4's tensors for V1, `fp16.*` for V2). `<weights>.narrow` is taken when it is there; a file made for another model is refused (`model.down.0`), a missing or broken file
+  that `NR_NARROW` names refuses the creation. V1: `narrow16.cuh`, `enc16.cuh`, `last16.cuh`, KIND 3 of `duo32_e4`; V2: `narrow16_f16.cuh`, EDGE 2 and 4 of `onepass32_h`, max 1 code from the same
+  narrow network in PyTorch. The log: 62 kernels, 141 launches (V1); 65 kernels, 165 launches (V2). Times: §N20; gate WORSE on V1.
+- **`NR_PTX=12`**: nr-dropin's 512 and 256-channel kernels, now in the bands (kind `TOKENS` of `flow.cuh`: bands counted in tokens, ending at a whole CTA). Another rounding of the FP16
+  network, as close to PyTorch as the default (max 1 code, 4.24e-7 against 4.29e-7). −0.27 to −0.35 ms on `m16n8k16`, −0.50 to −0.58 on SM75 on A. The first thing to time on a Turing card.
+- **`NR_PADDING=small`** (§N16). −0.15 to −0.21 ms on V1 (one run −0.08), −0.25 to −0.32 on `m16n8k16`, −0.28 to −0.48 on SM75 on A. Gate WORSE on V1: seq-004102 ×1.15 and 0.4 codes darker, the six photographs ×1.07.
+
+**For a Turing card.** `NR_V2_WIDE` and `NR_V2_ROWS` (§N18) give the default's bytes with more CTAs on a 64 KB SM. `tools/turing/` holds every kernel of an SM75-only DLL to a
+Turing SM's CTAs on a newer card; it puts `NR_PTX=12` first (−0.9 ms of 8 at 1216×704) and `NR_V2_ROWS` first among the bit-identical switches (−0.2 to −0.4). It does not reproduce the tester's
+comparison with nr-dropin: it only orders the kit's runs.

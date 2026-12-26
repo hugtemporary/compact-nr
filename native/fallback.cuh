@@ -179,7 +179,7 @@ struct Fallback {
     }
 
     // nr_create with NR_FALLBACK: the first rung that can be made.
-    static std::unique_ptr<Engine> create(const wchar_t* weights, int device, unsigned width, unsigned height, int level) {
+    static std::unique_ptr<Engine> create(const wchar_t* weights, int device, unsigned width, unsigned height, int level, const char* plan = nullptr) {
         bool best_fp8 = false;
 #ifndef NR_SM75_ONLY
         {
@@ -205,6 +205,7 @@ struct Fallback {
             Choice choice = rungs[r];
             choice.rung = static_cast<int>(r);
             choice.hooks = true;
+            choice.plan = plan;
             std::string why;
             try {
                 auto owned = std::make_unique<Engine>(device);

@@ -508,7 +508,7 @@ __global__ __maxnreg__(160) void global_dense_team(const Byte* a, int tiles, int
 // are drawn in all, and the worker that draws the last of them (the others have left the counter for good) sets it back.
 // No worker waits for another, so the launch ends whatever the order of its CTAs.
 template<int MT, int MODE>
-__global__ __maxnreg__(112) void global_dense_workers(const Byte* a, int tiles, int K, int N, QW w, GlobalFm p, const GlobalJob* jobs, int count, unsigned* ticket) {
+__global__ NR_REGS_OR(112, MT == 5 && MODE == 2 ? 104 : 112) void global_dense_workers(const Byte* a, int tiles, int K, int N, QW w, GlobalFm p, const GlobalJob* jobs, int count, unsigned* ticket) {
 #if NR_HAS_E4
     const int lane = threadIdx.x % 32;
     const __half2 inverse = both(w.inverse);

@@ -51,15 +51,24 @@ struct DuoTable {
     Quad32 ffn_gain[4], attention_gain[4];   // [j]
 };
 
+// KIND 3 (the network's narrow form, narrow16.cuh): what the decoder pair needs beside the two blocks' tables. `skip`: the matrix from
+// the 16-channel skip to 32 channels, four MMAs of one k step (Merge32::narrow). `out`: the matrix from (convolution, state's first
+// term, state's second term) to the 16 channels of the result, three k steps of two MMAs (onepass32_e4, MODE 4).
+struct DuoNarrow { const unsigned *skip, *out; Half out_inverse; };
+template<bool NARROW> struct DuoShared { DuoTable tables[2]; };
+// The first two k steps of `out` take the place of the second block's project weights, which this form has no use for.
+template<> struct DuoShared<true> { DuoTable tables[2]; Quad32 skip[2][32], out[32]; };
+
 // The table's words are read in one go and stored afterwards: a loop of load and store waits for the memory every time.
+// `project`: read the last four MMAs of the table there instead.
 template<int THREADS>
-__device__ __forceinline__ void duo_load(DuoTable& to, const Duo32& b) {
+__device__ __forceinline__ void duo_load(DuoTable& to, const Duo32& b, const unsigned* project = nullptr) {
     constexpr int EACH = 40 * 32 / THREADS;                  // MMAs per warp of the CTA
     const int m0 = threadIdx.x / 32 * EACH, l = threadIdx.x % 32;
     const Pair32* from = reinterpret_cast<const Pair32*>(b.table) + m0 * 32 + l;
     Pair32 held[EACH];
     #pragma unroll
-    for (int i = 0; i < EACH; ++i) held[i] = from[32 * i];
+    for (int i = 0; i < EACH; ++i) held[i] = project && m0 + i >= 36 ? reinterpret_cast<const Pair32*>(project)[(m0 + i - 36) * 32 + l] : from[32 * i];
     Quad32 v;
     const bool side = threadIdx.x < 44;
     const int n = threadIdx.x / 4, j = threadIdx.x % 4;
@@ -118,11 +127,11 @@ __device__ __forceinline__ void duo_mma(unsigned (&d)[T][4][2], const unsigned (
 }
 
 // `table` and `at_j`: the block's table seen from this lane and from its j (duo32_e4 moves the pointers).
-// Feed-forward with its residual (x is updated) and the value projection (v), one row of T * 16 pixels.
+// Feed-forward with its residual (x is updated; a: its E4M3 codes) and the value projection (v), one row of T * 16 pixels.
 template<int T>
-__device__ __forceinline__ void duo_ffn(unsigned (&x)[T][4][2], unsigned (&v)[T][4][2], const DuoTable& table, const DuoTable& at_j, const DuoScale& scale) {
+__device__ __forceinline__ void duo_ffn(unsigned (&x)[T][4][2], unsigned (&v)[T][4][2], unsigned (&a)[T][4], const DuoTable& table, const DuoTable& at_j, const DuoScale& scale) {
     const Quad32 (*mine)[32] = reinterpret_cast<const Quad32(*)[32]>(&table.pairs[0][0]);
-    unsigned a[T][4], H[4][T][4], d[T][4][2];
+    unsigned H[4][T][4], d[T][4][2];
     #pragma unroll
     for (int t = 0; t < T; ++t) duo_fragment(a[t], x[t]);
     #pragma unroll
@@ -157,15 +166,11 @@ __device__ __forceinline__ void duo_ffn(unsigned (&x)[T][4][2], unsigned (&v)[T]
 }
 
 // The convolution's partial sums with one more value row (v; the outer neighbours of this lane's two pixels come from
-// shared memory), then the projection of the row that is complete and its residual with `keep` (the state of that row).
-// `out` is that row's output.
+// shared memory). `sum`: the row that is complete.
 template<int T>
-__device__ __forceinline__ void duo_conv(unsigned (&out)[T][4][2], const unsigned (&v)[T][4][2], unsigned (&upper)[T][4][2],
-                                         unsigned (&middle)[T][4][2], const unsigned (&keep)[T][4][2], const Byte* cell, int odd_at,
-                                         const DuoTable& table, const DuoTable& at_j, const DuoScale& scale) {
-    const Quad32 (*mine)[32] = reinterpret_cast<const Quad32(*)[32]>(&table.pairs[0][0]);
+__device__ __forceinline__ void duo_sums(unsigned (&sum)[T][4][2], const unsigned (&v)[T][4][2], unsigned (&upper)[T][4][2],
+                                         unsigned (&middle)[T][4][2], const Byte* cell, int odd_at, const DuoTable& at_j) {
     const Quad32* taps = &at_j.taps[0][0];
-    unsigned sum[T][4][2];
     Quad32 left[T], right[T];
     #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -186,6 +191,15 @@ __device__ __forceinline__ void duo_conv(unsigned (&out)[T][4][2], const unsigne
             middle[t][q][h] = bits(__hfma2(h2(above.v[q]), value, dx == 0 ? __float2half2_rn(0.f) : h2(middle[t][q][h])));
         }
     }
+}
+// The same, then the projection of the complete row and its residual with `keep` (the state of that row): `out`, the block's output.
+template<int T>
+__device__ __forceinline__ void duo_conv(unsigned (&out)[T][4][2], const unsigned (&v)[T][4][2], unsigned (&upper)[T][4][2],
+                                         unsigned (&middle)[T][4][2], const unsigned (&keep)[T][4][2], const Byte* cell, int odd_at,
+                                         const DuoTable& table, const DuoTable& at_j, const DuoScale& scale) {
+    const Quad32 (*mine)[32] = reinterpret_cast<const Quad32(*)[32]>(&table.pairs[0][0]);
+    unsigned sum[T][4][2];
+    duo_sums<T>(sum, v, upper, middle, cell, odd_at, at_j);
     unsigned a[T][4], d[T][4][2];
     #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -200,6 +214,21 @@ __device__ __forceinline__ void duo_conv(unsigned (&out)[T][4][2], const unsigne
         const int t = i / 8, q = i / 2 % 4, h = i % 2;
         out[t][q][h] = bits(__hfma2(h2(keep[t][q][h]), h2(gain.v[q]), __hmul2(h2(d[t][q][h]), scale.project)));
     }
+}
+
+// One k step against the two column tiles of a 16-channel result.
+template<int T>
+__device__ __forceinline__ void duo_mma16(unsigned (&d)[T][2][2], const unsigned (&a)[T][4], const Quad32& at) {
+    const Quad32 b = at;
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        mma32(d[t][0][0], d[t][0][1], a[t][0], a[t][1], a[t][2], a[t][3], b.v[0], b.v[1]);
+        mma32(d[t][1][0], d[t][1][1], a[t][0], a[t][1], a[t][2], a[t][3], b.v[2], b.v[3]);
+    }
+}
+// Second E4M3 term of a pair of values, times 16.
+__device__ __forceinline__ unsigned duo_rest(unsigned v) {
+    return bits(__hmul2(__hsub2(h2(v), h2(f16pair(e4pair(v)))), __float2half2_rn(16.f)));
 }
 
 template<int T>
@@ -227,20 +256,32 @@ __device__ __forceinline__ unsigned duo_keep(unsigned v, void* at) {
 // Rows [start, start + rows) of the result are computed, both even (`height` rows exist): flow.cuh launches bands of rows. A
 // row's result needs two rows of the source on each side; the row below those is fetched and not used (flow.cuh: Kernel::spare). States are FP16 in fragment order
 // (fragment_channel32). `src` and `low` are read through the texture unit: linear textures of 16-byte texels.
+// KIND 3: KIND 2 between 16-channel states (narrow16.cuh), bit for bit onepass32_e4 with NARROW and then MODE 4: `src` is FP16
+// [rows][16] (8-byte texels), taken to 32 channels by narrow.skip, and `dst` gets FP16 [rows][16]. The second block then has no
+// residual and no projection of its own: it holds two partial sums per pixel instead of the row's state.
 template<int WARPS, int T, int KIND, bool FRAGMENT = false>
 __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e4(cudaTextureObject_t src, Half* dst, Half* pooled, int width, int height, int rows, int jobs, int round, Duo32 first, Duo32 second,
-                         cudaTextureObject_t low, const Half* skip_gain, int start) {
+                         cudaTextureObject_t low, const Half* skip_gain, int start, DuoNarrow narrow) {
 #if NR_HAS_E4
-    constexpr bool POOL = KIND == 1, MERGE = KIND == 2;
+    constexpr bool POOL = KIND == 1, NARROW = KIND == 3, MERGE = KIND == 2 || NARROW;
+    constexpr int OUT = NARROW ? 32 : 64;                   // bytes of a pixel of the result
     constexpr int PX = 16 * T * WARPS, LEFT = 2, INNER = PX - 2 * LEFT, LINE = (PX + 2) * 64, ODD_AT = duo_odd<PX>;
     __shared__ alignas(16) Byte line[2][LINE];              // the value row of each block: see duo_odd
-    __shared__ DuoTable tables[2];
+    __shared__ DuoShared<NARROW> store;
+    DuoTable (&tables)[2] = store.tables;
     __shared__ Quad32 skip[MERGE ? 4 : 1];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, j = lane % 4;
     const int local = 16 * T * warp + 2 * g;                          // strip pixel of this lane's first row
     static_assert(40 % WARPS == 0, "the tables are read by equal shares of the warps");
     duo_load<32 * WARPS>(tables[0], first);
-    duo_load<32 * WARPS>(tables[1], second);
+    duo_load<32 * WARPS>(tables[1], second, NARROW ? narrow.out : nullptr);
+    if constexpr (NARROW) {                                 // four MMAs of `skip` and the last two of `out`
+        static_assert(WARPS == 4, "a warp loads two of the six");
+        const Pair32* skips = reinterpret_cast<const Pair32*>(narrow.skip) + warp * 32 + lane;
+        const Pair32 one = *skips, two = warp < 2 ? reinterpret_cast<const Pair32*>(narrow.out)[(4 + warp) * 32 + lane] : Pair32{};
+        reinterpret_cast<Pair32*>(&store.skip[warp / 2][lane])[warp & 1] = one;
+        if (warp < 2) reinterpret_cast<Pair32*>(&store.out[lane])[warp] = two;
+    }
     if (MERGE && threadIdx.x < 4) {
         #pragma unroll
         for (int q = 0; q < 4; ++q) skip[j].v[q] = word(skip_gain + 8 * q + 2 * j);
@@ -249,7 +290,7 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
     Byte* const cell = line[0] + duo_keep((local / 2 * 4 + j) * 16, line[0] + 4 * threadIdx.x);
     const DuoTable* const lane_table = reinterpret_cast<const DuoTable*>(reinterpret_cast<const Byte*>(tables) + duo_keep(lane * 16, line[0] + 4 * threadIdx.x));
     const DuoTable* const taps_table = reinterpret_cast<const DuoTable*>(reinterpret_cast<const Byte*>(tables) + duo_keep(j * 16, line[0] + 4 * threadIdx.x));
-    const ptrdiff_t pitch = static_cast<ptrdiff_t>(width) * 64;
+    const ptrdiff_t pitch = static_cast<ptrdiff_t>(width) * 64, out_pitch = static_cast<ptrdiff_t>(width) * OUT;
     const int strips = (width + INNER - 1) / INNER;
     const long long all = static_cast<long long>(strips) * (rows / 2);
     // The CTAs of one SM do not run at the same speed: the warp schedulers prefer the oldest. With equal shares the first
@@ -287,8 +328,14 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
                 for (int h = 0; h < 2; ++h) {
                     to[t][h] = Quad32{};
                     if (in[t] && row_in) {
-                        const uint4 v = tex1Dfetch<uint4>(src, texel[t] + 4 * h);
-                        to[t][h] = Quad32{{v.x, v.y, v.z, v.w}};
+                        if constexpr (NARROW) {
+                            const uint2 v = tex1Dfetch<uint2>(src, texel[t] + 4 * h);
+                            to[t][h].v[0] = v.x;
+                            to[t][h].v[1] = v.y;
+                        } else {
+                            const uint4 v = tex1Dfetch<uint4>(src, texel[t] + 4 * h);
+                            to[t][h] = Quad32{{v.x, v.y, v.z, v.w}};
+                        }
                     }
                 }
                 texel[t] += width * 4;
@@ -325,7 +372,8 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
         unsigned a[2][T][4][2] = {}, upper_a[T][4][2] = {}, middle_a[T][4][2] = {};   // a, b: each block's state of this row and of the last
         unsigned b[2][T][4][2] = {}, upper_b[T][4][2] = {}, middle_b[T][4][2] = {};
         unsigned above[POOL ? T : 1][4] = {};
-        Byte* target = reinterpret_cast<Byte*>(dst) + (y0 - 4) * pitch + (static_cast<ptrdiff_t>(x0) * 4 + j) * 16;
+        unsigned held[NARROW ? 2 : 1][T][2][2] = {};                // NARROW: the result's partial sums of this row and of the last
+        Byte* target = reinterpret_cast<Byte*>(dst) + (y0 - 4) * out_pitch + (static_cast<ptrdiff_t>(x0) * 4 + j) * (OUT / 4);
         Byte* target_low = reinterpret_cast<Byte*>(pooled) + (y0 / 2 - 2) * (pitch / 2) + static_cast<ptrdiff_t>(x0 / 2) * 64 + j * (FRAGMENT ? 16 : 4);
         // One row. ODD: the parity of the step, of the value row y of block A and of the output row y - 2.
         auto advance = [&](int y, bool writes, auto odd) {
@@ -335,10 +383,23 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
             if constexpr (MERGE && ODD) across(fresh);
             const bool row_in = static_cast<unsigned>(y) < static_cast<unsigned>(height);
             const Quad32 gain = skip[MERGE ? j : 0];
+            unsigned wide[NARROW ? T : 1][4][2];                    // the skip in 32 channels
+            if constexpr (NARROW) {
+                unsigned code[T][4];
+                #pragma unroll
+                for (int i = 0; i < T * 2; ++i) {
+                    const Quad32& s = ahead[ODD][i / 2][i % 2];
+                    code[i / 2][i % 2] = e4quad(s.v[0], s.v[1]);
+                    code[i / 2][2 + i % 2] = e4quad(duo_rest(s.v[0]), duo_rest(s.v[1]));
+                }
+                #pragma unroll
+                for (int i = 0; i < T * 8; ++i) wide[i / 8][i / 2 % 4][i % 2] = 0;
+                duo_mma<T>(wide, code, reinterpret_cast<const Quad32(*)[32]>(&reinterpret_cast<const DuoShared<NARROW>*>(lane_table)->skip[0][0]), 0);
+            }
             #pragma unroll
             for (int i = 0; i < T * 8; ++i) {
                 const int t = i / 8, q = i / 2 % 4, h = i % 2;
-                unsigned w = ahead[ODD][t][h].v[q];
+                unsigned w = NARROW ? wide[NARROW ? t : 0][q][h] : ahead[ODD][t][h].v[q];
                 if constexpr (MERGE) {
                     const __half2 top = h2(up[ODD][t][h].v[q]), bottom = h2(ODD ? fresh[t][h].v[q] : up[1][t][h].v[q]);
                     const __half2 fy = __float2half2_rn(ODD ? 0.25f : 0.75f);
@@ -353,7 +414,8 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
             }
             fetch(ahead[1 - ODD]);
             if constexpr (MERGE && !ODD) fetch_low();
-            duo_ffn<T>(x, v, lane_table[0], taps_table[0], scale[0]);
+            unsigned codes[T][4];
+            duo_ffn<T>(x, v, codes, lane_table[0], taps_table[0], scale[0]);
             duo_publish<T>(cell, ODD_AT, v);
             __syncthreads();
             duo_conv<T>(mid, v, upper_a, middle_a, a[1 - ODD], cell, ODD_AT, lane_table[0], taps_table[0], scale[0]);
@@ -362,20 +424,42 @@ __global__ void __launch_bounds__(32 * WARPS, (T == 1 ? 12 : 8) / WARPS) duo32_e
             for (int i = 0; i < T * 8; ++i) {
                 if (!(in[i / 8] && mid_in)) mid[i / 8][i / 2 % 4][i % 2] = 0;
             }
-            duo_ffn<T>(mid, v, lane_table[1], taps_table[1], scale[1]);
+            duo_ffn<T>(mid, v, codes, lane_table[1], taps_table[1], scale[1]);
+            if constexpr (NARROW) {
+                unsigned (&now)[T][2][2] = held[ODD], rest[T][4][2], fine[T][4];
+                #pragma unroll
+                for (int i = 0; i < T * 8; ++i) rest[i / 8][i / 2 % 4][i % 2] = duo_rest(mid[i / 8][i / 2 % 4][i % 2]);
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    duo_fragment(fine[t], rest[t]);
+                    now[t][0][0] = now[t][0][1] = now[t][1][0] = now[t][1][1] = 0;
+                }
+                duo_mma16<T>(now, codes, lane_table[1].pairs[19][0]);
+                duo_mma16<T>(now, fine, reinterpret_cast<const DuoShared<NARROW>*>(lane_table)->out[0]);
+            }
             duo_publish<T>(cell + LINE, ODD_AT, v);
             __syncthreads();
-            duo_conv<T>(out, v, upper_b, middle_b, b[1 - ODD], cell + LINE, ODD_AT, lane_table[1], taps_table[1], scale[1]);
+            if constexpr (NARROW) {
+                unsigned sum[T][4][2], (&last)[T][2][2] = held[1 - ODD];
+                duo_sums<T>(sum, v, upper_b, middle_b, cell + LINE, ODD_AT, taps_table[1]);
+                #pragma unroll
+                for (int t = 0; t < T; ++t) duo_fragment(codes[t], sum[t]);
+                duo_mma16<T>(last, codes, lane_table[1].pairs[18][0]);
+                #pragma unroll
+                for (int i = 0; i < T * 4; ++i) out[i / 4][i / 2 % 2][i % 2] = scaled(last[i / 4][i / 2 % 2][i % 2], both(narrow.out_inverse));
+            } else duo_conv<T>(out, v, upper_b, middle_b, b[1 - ODD], cell + LINE, ODD_AT, lane_table[1], taps_table[1], scale[1]);
             if (writes) {
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        if (put[t]) *reinterpret_cast<Quad32*>(target + (16 * t + h) * 64) = Quad32{{out[t][0][h], out[t][1][h], out[t][2][h], out[t][3][h]}};
+                        if (!put[t]) continue;
+                        if constexpr (NARROW) *reinterpret_cast<Pair32*>(target + (16 * t + h) * OUT) = Pair32{{out[t][0][h], out[t][1][h]}};
+                        else *reinterpret_cast<Quad32*>(target + (16 * t + h) * OUT) = Quad32{{out[t][0][h], out[t][1][h], out[t][2][h], out[t][3][h]}};
                     }
                 }
             }
-            target += pitch;
+            target += out_pitch;
             if constexpr (POOL) {
                 // The pixels of a pair are this lane's two (the strip starts on an even pixel).
                 #pragma unroll

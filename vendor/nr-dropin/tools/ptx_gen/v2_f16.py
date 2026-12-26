@@ -281,15 +281,17 @@ def make_ffn_c32_v2(cfg: KernelConfig, source="std", k=16, rounds=4, max_regs=No
     return name, p.finish()
 
 
-def make_ffn_expmid_v2(cfg: KernelConfig, k=16, max_regs=None):
+def make_ffn_expmid_v2(cfg: KernelConfig, k=16, max_regs=None, fold=False):
     """Out[m, g*32 : +32] = SiLU(In[m, :C] @ W1[g*128 : +128, :C]^T) @ Wmid[g, 32, 128]^T.
-    Params: (u64 pIn, pW1, pWmid, pOut, u32 rows, u32 C); Grid: (ceil(rows / 128), C / 32, 1), Block: 256."""
+    Params: (u64 pIn, pW1, pWmid, pOut, u32 rows, u32 C); Grid: (ceil(rows / 128), C / 32, 1), Block: 256.
+    fold: one more parameter (u32 K, a multiple of 32): In is [rows][K] and W1 [4 C][K], K not C (W1 = expand * down, on the operand of the
+    down linear)."""
     assert (k == 8) == (cfg.target == "sm_75")
-    name = f"ffn_expmid_f16_k{k}_ptx"
+    name = f"ffn_expmid_fold_f16_k{k}_ptx" if fold else f"ffn_expmid_f16_k{k}_ptx"
     BT, MID = 8192, 16384          # W1 tile: 128 rows x 32 K
     p = Ptx(target=cfg.target, version=cfg.version)
     ptrs = ["pIn", "pW1", "pWmid", "pOut"]
-    p.entry(name, [("u64", n) for n in ptrs] + [("u32", "rows"), ("u32", "C")], MID + 8192, 256, max_regs=max_regs)
+    p.entry(name, [("u64", n) for n in ptrs] + [("u32", "rows"), ("u32", "C")] + ([("u32", "K")] if fold else []), MID + 8192, 256, max_regs=max_regs)
     ptr = {n: p.load_param_u64(n) for n in ptrs}
     rows, C = p.load_param_u32("rows"), p.load_param_u32("C")
     tid = p.special("tid.x")
@@ -299,10 +301,12 @@ def make_ffn_expmid_v2(cfg: KernelConfig, k=16, max_regs=None):
     smem = p.shared_addr(p.imm32(0))
     t16w = p.widen(p.shl32(t, 4))
     rowb = p.shl32(C, 1)
+    K = p.load_param_u32("K") if fold else C
+    colb = p.shl32(K, 1) if fold else rowb
     row0 = p.add32(p.mad32(p.special("ctaid.x"), 128, p.shl32(warp, 4)), g)
     rr = [row0, p.add32(row0, 8)]
     ok = [p.setp("lt.u32", r, rows) for r in rr]
-    a_base = [p.add64(p.add64(ptr["pIn"], p.mad_wide(r, rowb, 0)), t16w) for r in rr]
+    a_base = [p.add64(p.add64(ptr["pIn"], p.mad_wide(r, colb, 0)), t16w) for r in rr]
     for i in range(2):   # mid [32 out][128 hidden] -> 4 tiles
         idx = p.add32(tid, 256 * i)
         c2 = p.and32(idx, 15)
@@ -311,8 +315,8 @@ def make_ffn_expmid_v2(cfg: KernelConfig, k=16, max_regs=None):
         sts4(p, f"{p.add32(smem, d)}+{MID}", ldg4(p, src))
     ch = p.and32(tid, 3)
     w_rows = [p.shr32(tid, 2), p.add32(p.shr32(tid, 2), 64)]
-    w1g = p.add64(p.add64(ptr["pW1"], p.mad_wide(p.shl32(grp, 7), rowb, 0)), p.widen(p.shl32(ch, 4)))
-    w_src = [p.add64(w1g, p.mad_wide(r, rowb, 0)) for r in w_rows]
+    w1g = p.add64(p.add64(ptr["pW1"], p.mad_wide(p.shl32(grp, 7), colb, 0)), p.widen(p.shl32(ch, 4)))
+    w_src = [p.add64(w1g, p.mad_wide(r, colb, 0)) for r in w_rows]
 
     def stage(kreg, dst):
         kb = p.widen(p.shl32(kreg, 1))
@@ -328,7 +332,7 @@ def make_ffn_expmid_v2(cfg: KernelConfig, k=16, max_regs=None):
     acc = [zero2(p) for _ in range(16)]
     p.emit("L_k:")
     kn = p.add32(kk, 32)
-    more = p.setp("lt.u32", kn, C)
+    more = p.setp("lt.u32", kn, K)
     p.emit(f"@!{more} bra L_nopre;")
     stage(kn, nxt)
     p.emit("L_nopre:")
@@ -435,19 +439,24 @@ def make_split_l4_v2(cfg: KernelConfig, k=16, max_regs=None):
     return name, p.finish()
 
 
-def make_dwconv3x3_f16x2(cfg: KernelConfig, max_regs=None):
+def make_dwconv3x3_f16x2(cfg: KernelConfig, max_regs=None, rows=False):
     """Params: (u64 pIn, pW, pOut, u32 W, u32 H, u32 C); W [C, 1, 3, 3]. One thread = one pixel x 8 channels.
-    Grid: (ceil(W * H * C / 2048), 1, 1), Block: 256. sm_75."""
-    name = "dwconv3x3_f16x2_ptx"
+    Grid: (ceil(W * H * C / 2048), 1, 1), Block: 256. sm_75.
+    rows: two more parameters (u32 row0, row1): the launch computes the output rows [row0, row1) of the field, whose taps read
+    the rows around them; Grid: (ceil(W * (row1 - row0) * C / 2048), 1, 1)."""
+    name = "dwconv3x3_f16x2_rows_ptx" if rows else "dwconv3x3_f16x2_ptx"
     p = Ptx(target=cfg.target, version=cfg.version)
-    p.entry(name, [("u64", n) for n in ("pIn", "pW", "pOut")] + [("u32", n) for n in ("W", "H", "C")], 0, 256, max_regs=max_regs)
+    p.entry(name, [("u64", n) for n in ("pIn", "pW", "pOut")] + [("u32", n) for n in ("W", "H", "C") + (("row0", "row1") if rows else ())], 0, 256, max_regs=max_regs)
     p_in, p_w, p_out = (p.load_param_u64(n) for n in ("pIn", "pW", "pOut"))
     W, H, C = (p.load_param_u32(n) for n in ("W", "H", "C"))
+    row0, row1 = (p.load_param_u32("row0"), p.load_param_u32("row1")) if rows else (None, None)
     idx = p.mad32(p.special("ctaid.x"), 256, p.special("tid.x"))
     c8, px, y = p.shr32(C, 3), p.reg("b32"), p.reg("b32")
+    if rows:
+        idx = p.add32(idx, p.mul32(p.mul32(row0, W), c8))
     p.emit(f"div.u32 {px}, {idx}, {c8};")
     ch = p.shl32(p.sub32(idx, p.mul32(px, c8)), 3)
-    p.emit(f"@{p.setp('ge.u32', px, p.mul32(W, H))} ret;")
+    p.emit(f"@{p.setp('ge.u32', px, p.mul32(W, row1 or H))} ret;")
     p.emit(f"div.u32 {y}, {px}, {W};")
     x = p.sub32(px, p.mul32(y, W))
     pix_b, chw = p.shl32(C, 1), p.widen(p.shl32(ch, 1))
@@ -574,17 +583,21 @@ def make_dwconv3x3_toep_f16(cfg: KernelConfig, max_regs=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--variant", choices=["std", "lift", "pool", "up", "expmid", "split_l4", "dw", "dw_toep"], required=True)
+    ap.add_argument("--variant", choices=["std", "lift", "pool", "up", "expmid", "expmid_fold", "split_l4", "dw", "dw_rows", "dw_toep"], required=True)
     ap.add_argument("--k-step", type=int, choices=(8, 16), default=16)
     ap.add_argument("--target", default="sm_80")
     args = ap.parse_args()
     cfg = KernelConfig(target=args.target)
     if args.variant == "expmid":
         name, src = make_ffn_expmid_v2(cfg, args.k_step)
+    elif args.variant == "expmid_fold":
+        name, src = make_ffn_expmid_v2(cfg, args.k_step, fold=True)
     elif args.variant == "split_l4":
         name, src = make_split_l4_v2(cfg, args.k_step)
     elif args.variant == "dw":
         name, src = make_dwconv3x3_f16x2(cfg)
+    elif args.variant == "dw_rows":
+        name, src = make_dwconv3x3_f16x2(cfg, rows=True)
     elif args.variant == "dw_toep":
         name, src = make_dwconv3x3_toep_f16(cfg)
     else:

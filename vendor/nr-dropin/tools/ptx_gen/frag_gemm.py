@@ -203,15 +203,16 @@ def make_frag_gemm(cfg: KernelConfig, mode="plain", bm=128, bn=64, mr=1, nc=2, s
     return name, p.finish()
 
 
-def make_frag_expmid(cfg: KernelConfig, max_regs=None):
+def make_frag_expmid(cfg: KernelConfig, max_regs=None, fold=False):
     """Out[m, g*32 : +32] = SiLU(In[m, :C] @ W1[g*128 : +128, :C]^T) @ Wmid[g, 32, 128]^T for groups of 128 hidden units.
     W1 is staged tile by tile, Wmid is read directly; both in fragment_order().
-    Params: (u64 pIn, pW1, pWmid, pOut, u32 rows, u32 C); Grid: (C / 32, ceil(rows / 128), 1), Block: 256."""
+    Params: (u64 pIn, pW1, pWmid, pOut, u32 rows, u32 C); Grid: (C / 32, ceil(rows / 128), 1), Block: 256.
+    fold: one more parameter (u32 K, a multiple of 32): In is [rows][K] and W1 [4 C][K], K not C."""
     k = 8 if cfg.target == "sm_75" else 16
-    name, tile_b = f"ffn_expmid_frag_f16_k{k}_ptx", 8192
+    name, tile_b = f"ffn_expmid_frag_{'fold_' if fold else ''}f16_k{k}_ptx", 8192
     p = Ptx(target=cfg.target, version=cfg.version)
     ptrs = ["pIn", "pW1", "pWmid", "pOut"]
-    p.entry(name, [("u64", n) for n in ptrs] + [("u32", "rows"), ("u32", "C")], 2 * tile_b, 256, max_regs=max_regs)
+    p.entry(name, [("u64", n) for n in ptrs] + [("u32", "rows"), ("u32", "C")] + ([("u32", "K")] if fold else []), 2 * tile_b, 256, max_regs=max_regs)
     p_in, p_w1, p_mid, p_out = (p.load_param_u64(n) for n in ptrs)
     rows, C = p.load_param_u32("rows"), p.load_param_u32("C")
     tid = p.special("tid.x")
@@ -221,16 +222,17 @@ def make_frag_expmid(cfg: KernelConfig, max_regs=None):
     row0 = p.add32(p.mad32(p.special("ctaid.y"), 128, p.shl32(warp, 4)), g)
     rr = [row0, p.add32(row0, 8)]
     ok = [p.setp("lt.u32", r, rows) for r in rr]
-    a_ptr = [p.add64(p_in, p.mad_wide(r, row_b, p.widen(t16))) for r in rr]
+    K = p.load_param_u32("K") if fold else C
+    a_ptr = [p.add64(p_in, p.mad_wide(r, p.shl32(K, 1) if fold else row_b, p.widen(t16))) for r in rr]
     smem = p.shared_addr(p.imm32(0))
     # 16 tiles of 8 hidden units, [16 grp + tile][C / 32][32 lanes][16 B]: every thread copies one chunk of tile `warp` and one of `warp` + 8
-    pitch = p.shl32(C, 4)
+    pitch = p.shl32(K, 4)
     src = [p.add64(p_w1, p.mad_wide(p.add32(p.mad32(grp, 16, warp), 8 * i), pitch, p.widen(p.shl32(lane, 4)))) for i in range(2)]
     dst = p.shl32(tid, 4)
     cur, nxt, left = p.reg("b32"), p.reg("b32"), p.reg("b32")
     p.emit(f"mov.b32 {cur}, {smem};")
     p.emit(f"add.u32 {nxt}, {smem}, {tile_b};")
-    p.emit(f"mov.b32 {left}, {C};")
+    p.emit(f"mov.b32 {left}, {K};")
     for i, q in enumerate(src):
         sts4(p, f"{p.add32(cur, dst)}+{4096 * i}", ldg4(p, q))
     a = [ldg4(p, q, o) for q, o in zip(a_ptr, ok)]
@@ -283,7 +285,7 @@ def make_frag_expmid(cfg: KernelConfig, max_regs=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--mode", choices=("plain", "silu", "res", "part", "expmid"), default="plain")
+    ap.add_argument("--mode", choices=("plain", "silu", "res", "part", "expmid", "expmid_fold"), default="plain")
     ap.add_argument("--staged", action="store_true")
     ap.add_argument("--bm", type=int, default=128)
     ap.add_argument("--bn", type=int, default=64)
@@ -291,8 +293,8 @@ def main():
     ap.add_argument("--target", default="sm_75")
     a = ap.parse_args()
     cfg, regs = KernelConfig(target=a.target), a.max_regs or None
-    if a.mode == "expmid":
-        name, src = make_frag_expmid(cfg, regs)
+    if a.mode.startswith("expmid"):
+        name, src = make_frag_expmid(cfg, regs, fold=a.mode == "expmid_fold")
     else:
         name, src = make_frag_gemm(cfg, a.mode, a.bm, a.bn, 1, 2, a.staged, max_regs=regs)
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:

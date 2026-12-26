@@ -270,6 +270,31 @@ def throttle_count():
         return None
 
 
+# What NVML calls the clocks' event reasons and a measurement must not have run under (nvml.h, nvmlClocksEventReason* and
+# nvmlClocksThrottleReason*): hardware slowdown 0x8, software thermal slowdown 0x20, hardware thermal 0x40, power brake 0x80.
+# The software power cap (0x4) is not among them: it is a laptop's normal state under load.
+SLOWED = 0x8 | 0x20 | 0x40 | 0x80
+_nvml = []
+
+
+def slow_reasons():
+    """The SLOWED bits that are active on the first card now, or None where the driver does not say. A call takes microseconds
+    (NVML, which comes with the display driver). throttle_count's software counter is no measure of heat on every card: on an RTX 5060
+    Laptop it runs with the power cap's, also when the card is idle at 64 C (2026-12-26)."""
+    try:
+        if not _nvml:
+            lib = C.WinDLL("nvml.dll") if sys.platform == "win32" else C.CDLL("libnvidia-ml.so.1")
+            handle = C.c_void_p()
+            if lib.nvmlInit_v2() or lib.nvmlDeviceGetHandleByIndex_v2(0, C.byref(handle)):
+                return None
+            _nvml.append((lib.nvmlDeviceGetCurrentClocksThrottleReasons, handle))
+        value = C.c_ulonglong()
+        call, handle = _nvml[0]
+        return None if call(handle, C.byref(value)) else value.value & SLOWED
+    except (OSError, AttributeError):
+        return None
+
+
 def cool(limit=70, target=64, wait=90, say=print):
     """The vendored tuner's guard: at `limit` degrees or more, wait until `target` or `wait` seconds. Returns the temperature."""
     t = temperature()

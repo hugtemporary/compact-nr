@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..617fee0 100644
+index 25f8092..438303d 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,4760 @@
+@@ -1,591 +1,5112 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -853,9 +853,11 @@ index 25f8092..617fee0 100644
 +#include <utility>
 +#include <vector>
 +#include "log.cuh"
++#include "pace.cuh"   // r5/selftune
 +#include "embed.cuh"
 +#include "plan.cuh"
 +#include "flow.cuh"
++#include "variants.cuh"   // r5/tune-var
 +#include "ptx.cuh"
 +#ifdef NR_CUBLAS_MAJOR
 +#define NR_TEXT_(x) #x
@@ -864,6 +866,7 @@ index 25f8092..617fee0 100644
 +#endif
 +
 +namespace {
++#include "regs.cuh"   // r5/tune-var
 +#include "kernels.cuh"
 +#include "attention.cuh"
 +#include "fused32.cuh"
@@ -873,12 +876,17 @@ index 25f8092..617fee0 100644
 +#include "fp8.cuh"
 +#include "onepass32.cuh"
 +#include "duo32.cuh"
++#include "narrow16.cuh"     // r5/narrow
++#include "enc16.cuh"        // r5/narrow
++#include "narrow_file.cuh"  // r5/narrow
 +#include "resample.cuh"
 +#include "features16.cuh"
 +#include "feat32.cuh"
 +#include "edges32.cuh"
 +#include "halfres.cuh"
++#include "last16.cuh"       // r5/narrow
 +#include "onepass32_f16.cuh"
++#include "narrow16_f16.cuh"   // r5/h32
 +#include "ptx32.cuh"   // m2/p32
 +#include "window_e4.cuh"
 +#include "mid.cuh"
@@ -929,7 +937,17 @@ index 25f8092..617fee0 100644
 +// engine's stream is non-blocking, so it does not wait for the default stream that carries the copy: a kernel launched
 +// right behind cudaMemcpy can read the old bytes (measured from 128 KB up: swarm/r4/integ/work/race.cu). Here such kernels pack
 +// the weights, so an engine would keep the damage for as long as it lives.
++constexpr size_t pace_piece = size_t(1) << 20;   // r5/selftune
 +inline cudaError_t upload(void* to, const void* from, size_t bytes) {
++    // r5/selftune: beside a running engine in pieces, and waiting for the copy's own (default) stream, not for the other engine's frame.
++    if (nrpace::on()) {
++        for (size_t at = 0; at < bytes; at += pace_piece) {
++            nrpace::step();
++            const cudaError_t part = cudaMemcpy(static_cast<char*>(to) + at, static_cast<const char*>(from) + at, std::min(pace_piece, bytes - at), cudaMemcpyHostToDevice);
++            if (part != cudaSuccess) return part;
++        }
++        return cudaStreamSynchronize(cudaStreamLegacy);
++    }
 +    const cudaError_t copied = cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice);
 +    return copied == cudaSuccess ? cudaDeviceSynchronize() : copied;
 +}
@@ -939,26 +957,30 @@ index 25f8092..617fee0 100644
 +    ~EngineResources() {
 +        cudaSetDevice(device);
 +        if (stream) cudaStreamSynchronize(stream);
++        nrpace::rest();   // r5/selftune, here and at the frees
 +        if (replay) cudaGraphExecDestroy(replay);
 +        if (graph) cudaGraphDestroy(graph);
 +#ifndef NR_NO_CUBLAS
 +        if (blas) cublasDestroy(blas);
 +#endif
 +        for (auto& entry : textures) cudaDestroyTextureObject(entry.object);
-+        for (void* ptr : memory) cudaFree(ptr);
++        for (void* ptr : memory) if (!pool || !pool->give(ptr)) { nrpace::rest(); cudaFree(ptr); }
 +        if (stream) cudaStreamDestroy(stream);
 +        ptx.unload();   // nr-dropin's kernels (ptx.cuh): after the graphs that hold their functions
 +    }
 +
++    void release(void* ptr) { if (!pool || !pool->give(ptr)) cudaFree(ptr); }   // r5/selftune
++    std::shared_ptr<nrpace::Pool> pool = nrpace::current().pool;                // r5/selftune: null but for nr_create_like
 +    template<class T> T* allocate(size_t count) {
 +        T* ptr = nullptr;
 +        // NR_FAIL_AT=memory (options.cuh): this allocation asks for more than any card has, so that the driver itself says no.
 +        if (fail_allocation && ++allocations == fail_allocation) count = (size_t(1) << 42) / sizeof(T);
-+        check(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)), "allocate device memory");
++        if (pool) ptr = static_cast<T*>(pool->take(count * sizeof(T), nrpace::step));   // r5/selftune
++        else check(cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)), "allocate device memory");
 +        try {
 +            memory.push_back(ptr);
 +        } catch (...) {
-+            cudaFree(ptr);
++            release(ptr);
 +            throw;
 +        }
 +        return ptr;
@@ -1124,7 +1146,8 @@ index 25f8092..617fee0 100644
 +        check(cudaGetDeviceProperties(&props, resources_.device), "query CUDA device");
 +        sm_ = props.major * 10 + props.minor;
 +        // compact_nr.plan (plan.cuh): tuning switches found by measurement on this card, taken where the environment sets none.
-+        plan_.load(props.name, width, height);
++        plan_.load(props.name, props.multiProcessorCount, width, height, choice.plan);   // r5/tune-core: or the text of nr_create_ex
++        choice_.plan = nullptr;   // r5/tune-core: the caller's text is not kept
 +        // Development only: NR_ALLOW_NEWER_SM=1 lets the SM75 code run on a newer card (JIT from the embedded PTX),
 +        // so kernels can be iterated without a Turing GPU. Timings taken that way do not describe Turing.
 +        const char* newer = std::getenv("NR_ALLOW_NEWER_SM");
@@ -1373,6 +1396,13 @@ index 25f8092..617fee0 100644
 +        // image runs m16n8k16, its m16n8k8 kernels (ptx_v2_k8) in the sm_75 image. NR_PTX_PICK: see ptx_pick.
 +        fail_here("module");   // NR_FAIL_AT=module (options.cuh): a kernel module that does not load is one more reason to fall
 +        ptx_setup(props.major * 10 + props.minor);
++        // r5/hmid, NR_V2_TWO: window kernels with two windows per CTA, a mask of channels / 64 (2: 128, 4: 256). Same picture.
++#ifdef NR_SM75_ONLY
++        two16_ = 0;
++#else
++        two16_ = props.major < 8 ? 0 : 6;
++#endif
++        if (const char* v = plan_.env("NR_V2_TWO")) two16_ = std::atoi(v) & 6;
 +        ptx8_setup(props.major * 10 + props.minor);   // m2/p8: NR_PTX8, the same for stages of the V1 path
 +        ptx32_setup(props.major * 10 + props.minor);   // m2/p32: NR_PTX bits 64 and 128 (ptx32.cuh)
 +        // One pass per 32-channel DWConv block (onepass32.cuh). NR_ONEPASS=0: the two-pass kernels of fp8.cuh.
@@ -1415,6 +1445,8 @@ index 25f8092..617fee0 100644
 +        if (const char* v = plan_.env("NR_V2_BAND")) v2_band_ = std::max(0, std::atoi(v) & ~1);
 +        if (const char* v = plan_.env("NR_V2_PLACE")) v2_place_ = std::atoi(v);
 +        if (const char* v = plan_.env("NR_V2_SHAPE")) v2_shape_ = v;   // onepass32h
++        if (const char* v = plan_.env("NR_V2_WIDE")) v2_wide_ = std::atoi(v);   // r5/h32: other shapes for the half-resolution blocks, onepass32h
++        if (const char* v = plan_.env("NR_V2_FIXED")) v2_fixed_ = std::atoi(v) != 0;   // r5/h32: 0, the general kernels in the launches of the frame
 +        if (const char* v = std::getenv("NR_V2_WARPS")) v2_warps_ = std::atoi(v);
 +        if (const char* v = std::getenv("NR_V2_PAD")) v2_pad_ = std::atoi(v);
 +        if (const char* v = std::getenv("NR_V2_INFO")) v2_info_ = std::atoi(v) != 0;
@@ -1440,8 +1472,12 @@ index 25f8092..617fee0 100644
 +        // NR_RS_ONE (bit mask): linears that run one E4M3 term although NR_RS_TERMS gives their level two. Bit l:
 +        // the down linear of level l; bit 8 + l: the up linear of level l. A calibration file names its own mask.
 +        if (const char* one = std::getenv("NR_RS_ONE")) rs_one_ = std::atoi(one);
++        load_narrow(weights);   // r5/narrow: NR_NARROW, or "<weights>.narrow" (narrow_file.cuh)
 +        prepare_layers();
++        if (!fp8_ && !narrow_file_.empty()) prepare_narrow16();   // r5/h32: before prepare_resample, the down linear of level 0 is replaced
 +        prepare_resample();
++        if (fp8_) prepare_narrow();   // r5/narrow
++        ptx_prepare_fold();   // r5/hmid
 +        release_calibrated();
 +        if (fp8_ && !has_dwconv_) throw std::runtime_error("FP8 path needs the DWConv model");
 +        allocate();
@@ -1450,6 +1486,33 @@ index 25f8092..617fee0 100644
 +
 +    cudaStream_t stream() const { return resources_.stream; }
 +    // What runs, for nr_path and the self-test.
++    std::string plan_used() const { return plan_.summary(); }   // r5/tune-core
++    // r5/selftune: a second engine of the same path, size and device, and what it takes over (nr.h, nr_create_like and nr_hand_over).
++    std::unique_ptr<Engine> like(const wchar_t* weights, const char* plan) const {
++        if (through_) throw std::runtime_error("nr_create_like: the engine runs no network");
++        auto made = std::make_unique<Engine>(resources_.device);
++        Choice choice;
++        choice.fp16 = !fp8_;
++        choice.half = half_;
++        choice.plan = plan;
++        made->initialize(weights, static_cast<unsigned>(picture_.width), static_cast<unsigned>(picture_.height), choice);
++        if (made->path() != path()) throw std::runtime_error("nr_create_like: the new engine took another path (" + made->path() + ")");
++        return made;
++    }
++    uint64_t history_address() const { return reinterpret_cast<uint64_t>(history_); }
++    uint32_t seed() const { return seed_; }
++    void hand_over(Engine& to, unsigned flags) {
++        if (through_ || to.through_ || to.resources_.device != resources_.device || to.picture_.width != picture_.width || to.picture_.height != picture_.height)
++            throw std::runtime_error("nr_hand_over: two engines of one device, size and path are needed");
++        if (flags & NR_HAND_STATE) {
++            if (history_valid_) check(cudaMemcpyAsync(to.history_, history_, size_t(picture_.width) * picture_.height * 4 * sizeof(Half), cudaMemcpyDeviceToDevice, stream()), "hand the history over");
++            to.seed_ = seed_;
++            to.history_valid_ = history_valid_;
++            if (std::memcmp(&params_, &to.params_, sizeof params_)) { to.params_ = params_; to.params_changed_ = true; }
++        }
++        if (flags & NR_HAND_STREAM) std::swap(resources_.stream, to.resources_.stream);
++        if (flags & NR_HAND_ROLE) std::swap(fallback_, to.fallback_);
++    }
 +    std::string path() const {
 +        if (through_) return "none: every frame is a copy of the input (" + through_why_ + ")";
 +        std::string text = fp8_ ? "V1, FP8 E4M3 (m16n8k32)" :
@@ -1466,6 +1529,7 @@ index 25f8092..617fee0 100644
 +    // NR_PROFILE=1: one uncaptured pass with a stream synchronize after each stage, printed to stderr at creation.
 +    // The synchronizes add overhead, so the stages sum to more than the graph replay; the shares are what matter.
 +    void mark(const std::string& stage) {
++        if (nrpace::on() && !capturing_) { cudaStreamSynchronize(stream()); nrpace::step(); }   // r5/selftune: a warm-up pass beside a running engine, stage by stage
 +        if (!profiling_) return;
 +        cudaStreamSynchronize(stream());
 +        auto now = std::chrono::steady_clock::now();
@@ -1618,6 +1682,7 @@ index 25f8092..617fee0 100644
 +            for (size_t i = 0; i < scaled.size(); ++i) scaled[i] = __float2half(__half2float(gain.values[i]) * factor);
 +            check(cudaMemcpyAsync(gain.device, scaled.data(), scaled.size() * sizeof(Half), cudaMemcpyHostToDevice, stream()), "write merge gain");
 +        }
++        narrow16_params();   // r5/h32
 +        if (lanes_changed) ptx32_lanes();   // m2/p32: the constant features folded into nr-dropin's lift
 +        if (lanes_changed && lift_live_.table) {
 +            std::vector<Half> matrix(32 * 32);
@@ -1633,6 +1698,21 @@ index 25f8092..617fee0 100644
 +            pack_second32<<<blocks(32 * 32), threads, 0, stream()>>>(lift_live_.padded, first, second, 32 * 32, 32, scale, false);
 +            pack_table32<<<blocks(4 * 64 * 2), threads, 0, stream()>>>(first, second, lift_live_.table, 32, 32, false);
 +            check(cudaGetLastError(), "pack lift table");
++        }
++        if (lanes_changed && narrow_on_) {   // r5/narrow: to the end of the next block
++            const std::vector<unsigned> words = narrow_first_words();
++            check(cudaMemcpyAsync(const_cast<unsigned*>(narrow_[0].table), words.data(), words.size() * 4, cudaMemcpyHostToDevice, stream()), "write narrow weights");
++        }
++        const float factors[2] = {p.main_gain, p.full_skip};
++        if (narrow_late_ && std::memcmp(factors, narrow_factors_, sizeof(factors))) {
++            std::memcpy(narrow_factors_, factors, sizeof(factors));
++            const std::vector<unsigned> words = narrow_last_words();
++            check(cudaMemcpyAsync(const_cast<unsigned*>(narrow_[3].table), words.data(), words.size() * 4, cudaMemcpyHostToDevice, stream()), "write narrow weights");
++            std::vector<Half> gain(16);
++            const auto& own = narrow_tensor("last.gain", 1, 1, 16);
++            std::memcpy(gain.data(), own.data.data(), 32);
++            for (Half& g : gain) g = __float2half(__half2float(g) * p.main_gain);
++            check(cudaMemcpyAsync(const_cast<Half*>(narrow_[3].gain), gain.data(), 32, cudaMemcpyHostToDevice, stream()), "write narrow gain");
 +        }
 +        if (params_logged_ < 200) {
 +            ++params_logged_;
@@ -1855,7 +1935,7 @@ index 25f8092..617fee0 100644
 +        check(cudaStreamSynchronize(stream()), "synchronize before releasing the calibrated weights");
 +        auto& memory = resources_.memory;
 +        memory.erase(std::remove(memory.begin(), memory.end(), static_cast<void*>(calibrated_slab_)), memory.end());
-+        cudaFree(calibrated_slab_);
++        resources_.release(calibrated_slab_);   // r5/selftune
 +        calibrated_slab_ = nullptr;
 +        calibrated_.clear();
 +    }
@@ -2376,6 +2456,7 @@ index 25f8092..617fee0 100644
 +                repack_units16<<<blocks(n * k), threads, 0, stream()>>>(natural, unit, n * k, k);
 +                check(cudaGetLastError(), "repack expand * down");
 +                expand_down_[l] = unit;
++                expand_down_natural_[l] = natural;   // r5/hmid
 +            }
 +        }
 +        if (g16_) {
@@ -2433,6 +2514,8 @@ index 25f8092..617fee0 100644
 +            if (rs_dense_ >> (4 + l) & 1) rs_up_[l] = global_order2(qup_[l], c, 2 * c, false);
 +        }
 +    }
++
++#include "narrow_host.cuh"   // r5/narrow: the .narrow file, its weights packed, launch_narrow
 +
 +    void allocate() {
 +        auto mem = [&](size_t n) { return resources_.allocate<Half>(n); };
@@ -2495,7 +2578,7 @@ index 25f8092..617fee0 100644
 +            size_t most = 0;
 +            for (int l = 1; l < levels; ++l) {
 +                const int lw = geometry_.padded_width >> (l + 1), lh = geometry_.padded_height >> (l + 1);
-+                const size_t level = static_cast<size_t>(blocks(lw + 4, 8)) * blocks(lh + 4, 8) * pair16_slot(32 << l);
++                const size_t level = static_cast<size_t>(blocks(lw + 4, 8) + 1) / 2 * 2 * blocks(lh + 4, 8) * pair16_slot(32 << l);   // r5/hmid: an even number a row, for CTAs of two windows
 +                most = flow16_bands_ >= 2 ? most + level : std::max(most, level);
 +            }
 +            if (most) pair16_scratch_ = resources_.allocate<uint4>(most);
@@ -2936,10 +3019,34 @@ index 25f8092..617fee0 100644
 +        }
 +    }
 +
++#include "narrow16_host.cuh"   // r5/h32
 +    using Kernel16 = void (*)(const Half*, Half*, Half*, int, int, int, Block32H, Merge32, int, Compose32);
 +    // onepass32_h<warps, mode, place>. NR_V2_ABLATE builds also have eight warps, the weights in global memory
 +    // (place 8) and the ablations (place 16 + n: ABL n at place 0).
-+    static Kernel16 kernel16(int warps, int place, int mode, bool edge = false) {
++    static Kernel16 kernel16(int warps, int place, int mode, bool edge = false, int form = 0) {
++        // r5/h32: decoder.0.0 with a 16-channel skip (form 2), decoder.0.1 with a 16-channel output (form 4), onepass32_h's EDGE.
++        // Form 1, 3, 9: the frame's own launches fixed at compile time (FIXED in onepass32_h; the same bits); NR_V2_WIDE's shapes exist so only.
++        if (form == 2 || form == 4) {
++            if (warps == 8 && place == 4 && form == 4) return onepass32_h<8, 0, 4, 0, 4>;
++            if (warps == 8 && place == 6 && form == 2) return onepass32_h<8, 0, 6, 0, 2>;
++            if (warps == 4 && place == 6 && form == 4) return onepass32_h<4, 0, 6, 0, 4>;
++            if (mode != 0 || warps != 4 || place < 0 || place > 2) throw std::runtime_error("no such narrow form of the V2 one-pass kernel");
++            if (form == 4) return onepass32_h<4, 0, 0, 0, 4>;
++            return place == 1 ? onepass32_h<4, 0, 1, 0, 2> : onepass32_h<4, 0, 2, 0, 2>;
++        }
++        if (form) {
++            if (warps == 8 && place == 4 && mode == 0 && form == 1) return onepass32_h<8, 0, 4, 0, 1>;
++            if (warps == 8 && place == 4 && mode == 2) return onepass32_h<8, 2, 4, 0, 1>;
++            if (warps == 8 && place == 6 && form == 3) return onepass32_h<8, 0, 6, 0, 3>;
++            if (warps == 4 && place == 6 && mode == 0 && form == 1) return onepass32_h<4, 0, 6, 0, 1>;
++            if (warps == 4 && place == 4 && mode == 3) return onepass32_h<4, 3, 4, 0, 9>;
++            if (warps == 4 && mode == 0 && form == 1 && place == 0) return onepass32_h<4, 0, 0, 0, 1>;
++            if (warps == 4 && mode == 0 && form == 3 && (place == 1 || place == 2)) return place == 1 ? onepass32_h<4, 0, 1, 0, 3> : onepass32_h<4, 0, 2, 0, 3>;
++            if (warps == 4 && mode == 2 && (place == 0 || place == 2)) return place == 0 ? onepass32_h<4, 2, 0, 0, 1> : onepass32_h<4, 2, 2, 0, 1>;
++            if (warps == 4 && mode == 1 && (place == 0 || place == 2)) return onepass32_h<4, 1, 0, 0, 9>;
++            if (warps == 4 && mode == 3 && place >= 0 && place < 3) return place == 2 ? onepass32_h<4, 3, 2, 0, 9> : onepass32_h<4, 3, 0, 0, 9>;
++        }
++        // r5/h32
 +        // NR_V2_EDGE: MODE 3 on the 16-byte feature field, MODE 1 with the compose. Places that are the same kernel (MODE 3
 +        // never holds the expand in registers, MODE 1 always holds the value there) share one instantiation.
 +        if (edge && warps == 4 && place >= 0 && place < 3 && (mode == 1 || mode == 3)) {
@@ -3012,8 +3119,19 @@ index 25f8092..617fee0 100644
 +        // NR_V2_EDGE: `first` on the 16-byte feature field (the frame slot holds the constant features), `last` with the compose.
 +        const bool edge = (lift && compact16_) || (head && compose.slot);
 +        if (edge && !edge16_shape()) throw std::runtime_error("NR_V2_EDGE needs the four-warp kernels at placement 0 to 2: set NR_V2_EDGE=0 with this NR_V2_WARPS or NR_V2_PLACE");
++        int form = narrow16_on_ && mode == 0 ? (&layer == &dec_[0][0] ? 2 : &layer == &dec_[0][1] ? 4 : 0) : 0;   // r5/h32
++        if (!form && v2_fixed_) {   // r5/h32: the launches of the default frame
++            if (mode == 0) form = !merge.low && order == 0 ? 1 : merge.low && !merge.up_gain && order == 32 ? 3 : 0;
++            else if (mode == 2) form = order == 16 ? 1 : 0;
++            else form = edge && order == 0 && (lift || (merge.low && merge.up_gain)) ? 9 : 0;
++        }
++        if (form == 2) merge.skip_gain = reinterpret_cast<const Half*>(narrow16_skip_);   // r5/h32
 +        if (lift && edge) compose = Compose32{frame_, geometry_, conditioning_, warped_, history_};
-+        const int warps = v2_warps_;
++        // NR_V2_WIDE (r5/h32), for a Turing SM, where the placements below hold two CTAs of four warps; the same bits. 1: the
++        // half-resolution blocks in CTAs of eight warps (two of them there); 2: in three CTAs of four (placement 6; `first` with
++        // placement 4), where shared memory allows it; 3: both, eight warps where three CTAs do not fit.
++        const bool third = (v2_wide_ & 2) && form && (mode == 0 || mode == 3) && !merge.low, wide = (v2_wide_ & 1) && form && !third && (mode == 0 || mode == 2);
++        const int warps = wide ? 8 : third ? 4 : v2_warps_;
 +        const int area = onepass32h_area(warps, order, pooled != nullptr, merge.low != nullptr, head != nullptr) + v2_pad_;
 +        // Where the weights live: the placement that puts the most CTAs of this launch on an SM of this card, in the
 +        // order all in shared memory, value in registers, expand in registers (NR_V2_PLACE fixes it).
@@ -3030,15 +3148,15 @@ index 25f8092..617fee0 100644
 +                if (at) ++at;
 +            }
 +        }
-+        int place = shape_place >= 0 ? shape_place : v2_place_, resident = 0;
++        int place = wide ? (merge.low ? 6 : 4) : third ? (mode == 3 ? 4 : 6) : shape_place >= 0 ? shape_place : v2_place_, resident = 0;   // r5/h32: wide, third
 +        if (place < 0) {
 +            for (int candidate : {0, 2, 1}) {
 +                int fits = 0;
-+                check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fits, kernel16(warps, candidate, mode, edge), 32 * warps, area), "occupancy");
++                check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fits, kernel16(warps, candidate, mode, edge, form), 32 * warps, area), "occupancy");
 +                if (fits > resident) { resident = fits; place = candidate; }
 +            }
 +        }
-+        const Kernel16 kernel = kernel16(warps, place, mode, edge);
++        const Kernel16 kernel = kernel16(warps, place, mode, edge, form);
 +        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 32 * warps, area), "occupancy");
 +        const int strips = blocks(w, 16 * warps - (pooled ? 4 : 2));
 +        const int rows = needed > 0 && needed < h && !pooled && onepass_rows_ ? needed : h;
@@ -3130,7 +3248,7 @@ index 25f8092..617fee0 100644
 +        if (!layer.one.table || !spare || (head && !layer.one.head_table) || (lift && !(layer.one.lift_table && pooled)) ||
 +            (merge.low && pooled)) return false;
 +        constexpr int W = 4;   // warps per CTA: strips of 64 pixels, 62 of them written (60 when pooling)
-+        const int mode = head ? 1 : lift ? 3 : pooled ? 2 : 0;
++        const int mode = head ? 1 : lift ? 3 : pooled ? 2 : &layer == &dec_[0][1] && narrow_late_ ? 4 : 0;
 +        int bands = blocks(h, onepass_band_), band = onepass_band_;
 +        if (needed > 0 && needed < h && !pooled && onepass_rows_) {
 +            bands = blocks(needed, onepass_band_);
@@ -3143,9 +3261,14 @@ index 25f8092..617fee0 100644
 +            kernel<<<dim3(blocks(w, 16 * W - (pooled ? 4 : 2)), bands), 32 * W, area, stream()>>>(
 +                lift ? lift : state, head ? head : spare, pooled, w, h, band, layer.one, merge, order, compose);
 +        };
-+        switch (layer.terms32 * 10 + mode) {
++        if (merge.narrow) {   // r5/narrow
++            if (mode == 1) run(onepass32_e4<W, 1, 1, 1, 1, 4, true>);
++            else if (mode == 0) run(onepass32_e4<W, 1, 1, 1, 0, 4, true>);
++            else throw std::runtime_error("no kernel reads the narrow skip in this place");
++        } else switch (layer.terms32 * 10 + mode) {
 +            case 1110: run(onepass32_e4<W, 1, 1, 1, 0>); break;
 +            case 1111: run(onepass32_e4<W, 1, 1, 1, 1>); break;
++            case 1114: run(onepass32_e4<W, 1, 1, 1, 4>); break;   // r5/narrow
 +            case 1112: run(onepass32_e4<W, 1, 1, 1, 2>); break;
 +            case 1113: run(onepass32_e4<W, 1, 1, 1, 3>); break;
 +            case 1120: run(onepass32_e4<W, 1, 1, 2, 0>); break;
@@ -3171,6 +3294,7 @@ index 25f8092..617fee0 100644
 +        constexpr int W = 4, T = 1;
 +        const int strips = blocks(w, 16 * T * W - 4), rows = needed > 0 ? std::min(h, needed + (needed & 1)) : h;
 +        const size_t field = static_cast<size_t>(w) * h * 64;
++        const bool narrow = low && narrow_on_;               // r5/narrow: between 16-channel states (KIND 3)
 +        auto run = [&](auto kernel) {
 +            int resident = 0;
 +            check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel, 32 * W, 0), "occupancy");
@@ -3182,10 +3306,11 @@ index 25f8092..617fee0 100644
 +            const int jobs = std::max(1, std::min(each * sms, strips * rows / 2)), round = std::min(jobs, sms);
 +            if (capturing_) nrlog::line("two blocks in one launch, %s %dx%d: %d jobs, %d CTAs of %d warps per SM", pooled ? "encoder" : "decoder", w, h, jobs, resident, W);
 +            kernel<<<jobs, 32 * W, 0, stream()>>>(
-+                resources_.texture(state, field), spare, pooled, w, h, rows, jobs, round, duo_block(level[0].one), duo_block(level[1].one),
-+                low ? resources_.texture(low, field / 4) : 0, skip_gain, 0);
++                narrow ? resources_.texture(state, field / 2, 2) : resources_.texture(state, field), spare, pooled, w, h, rows, jobs, round, duo_block(level[0].one), duo_block(level[1].one),
++                low ? resources_.texture(low, field / 4) : 0, narrow ? narrow_gain_[1] : skip_gain, 0,
++                narrow ? DuoNarrow{narrow_skip_duo_, level[1].one.head_table, level[1].one.head_inverse} : DuoNarrow{});
 +        };
-+        if (pooled) run(duo32_e4<W, T, 1>); else run(duo32_e4<W, T, 2>);
++        if (pooled) run(duo32_e4<W, T, 1>); else if (narrow) run(duo32_e4<W, T, 3>); else run(duo32_e4<W, T, 2>);
 +        std::swap(state, spare);
 +        mark("dwconv c=32 two blocks " + std::to_string(w) + "x" + std::to_string(h) + (pooled ? " + pool" : " + merge"));
 +    }
@@ -3267,7 +3392,10 @@ index 25f8092..617fee0 100644
 +            };
 +            if (pooled) {
 +                if constexpr (C == 64) {
-+                    if (two_down(l - 1)) run(window_pair_e4<C, Shape::warps, Shape::rows, Shape::qrows, Shape::heads, 4, true, 2, Shape::frows>);
++                    if (narrow_on_) {   // r5/narrow
++                        from.down = narrow_down_;
++                        run(window_pair_e4<C, Shape::warps, Shape::rows, Shape::qrows, Shape::heads, 5, true, 1, Shape::frows>);
++                    } else if (two_down(l - 1)) run(window_pair_e4<C, Shape::warps, Shape::rows, Shape::qrows, Shape::heads, 4, true, 2, Shape::frows>);
 +                    else run(window_pair_e4<C, Shape::warps, Shape::rows, Shape::qrows, Shape::heads, 4, true, 1, Shape::frows>);
 +                } else throw std::runtime_error("a pooled field as the window kernel's input exists at 64 channels only");
 +            }
@@ -3396,7 +3524,6 @@ index 25f8092..617fee0 100644
 +    template<int C> void launch_pair16(Wide<C>, int l, int w, int h, const Layer& win, const Layer& dw, int head, bool pooled) {
 +        if constexpr (C >= 64) {
 +            using Shape = Pair16Shape<C>;
-+            constexpr int shared = pair16_bytes<C, Shape::heads, Shape::loc>;
 +            const int ys[] = {0, 4, 0, 4}, xs[] = {0, 4, 4, 0};
 +            const int top = ys[win.phase], left = xs[win.phase];
 +            if (head == 1 && (top || left)) throw std::runtime_error("a pooled window block must be unshifted");
@@ -3415,14 +3542,26 @@ index 25f8092..617fee0 100644
 +                window_back16<C, warps><<<ctas, 32 * warps, 0, stream()>>>(states_[l], geometry, attn, tail, rows16_scratch_[l], tiles);
 +                return;
 +            }
-+            auto run = [&](auto kernel) {
-+                if (shared + pair16_pad_ > 48 * 1024) check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared + pair16_pad_), "configure window shared memory");
-+                kernel<<<n, 32 * Shape::warps, shared + pair16_pad_, stream()>>>(states_[l], geometry, ffn, attn, from, tail, pair16_scratch_);
++            auto launch = [&](auto form) {   // r5/hmid: the shape as a type, one window per CTA or two
++                using Form = decltype(form);
++                constexpr int shared = Form::windows * pair16_bytes<C, Form::heads, Form::loc>;
++                auto run = [&](auto kernel) {
++                    if (shared + pair16_pad_ > 48 * 1024) check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared + pair16_pad_), "configure window shared memory");
++                    kernel<<<(n + Form::windows - 1) / Form::windows, 32 * Form::warps, shared + pair16_pad_, stream()>>>(states_[l], geometry, ffn, attn, from, tail, pair16_scratch_, n);
++                };
++                auto start = [&](auto in) {
++                    constexpr int IN = decltype(in)::value;
++                    if constexpr (Form::windows == 1) run(window_pair16<C, Form::warps, Form::rows, Form::qrows, Form::frows, Form::heads, IN, Form::loc, true, 1>);
++                    else if constexpr (C == 128) run(window_duo16a<C, Form::warps, Form::rows, Form::qrows, Form::frows, Form::heads, IN, Form::loc, true, Form::windows>);
++                    else run(window_duo16b<C, Form::warps, Form::rows, Form::qrows, Form::frows, Form::heads, IN, Form::loc, true, Form::windows>);
++                };
++                if (head == 1 && expand_down_[l]) start(std::integral_constant<int, 5>{});
++                else if (head == 1) start(std::integral_constant<int, 1>{});
++                else if (head == 3) start(std::integral_constant<int, 3>{});
++                else start(std::integral_constant<int, 0>{});
 +            };
-+            if (head == 1 && expand_down_[l]) run(window_pair16<C, Shape::warps, Shape::rows, Shape::qrows, Shape::frows, Shape::heads, 5, Shape::loc, true>);
-+            else if (head == 1) run(window_pair16<C, Shape::warps, Shape::rows, Shape::qrows, Shape::frows, Shape::heads, 1, Shape::loc, true>);
-+            else if (head == 3) run(window_pair16<C, Shape::warps, Shape::rows, Shape::qrows, Shape::frows, Shape::heads, 3, Shape::loc, true>);
-+            else run(window_pair16<C, Shape::warps, Shape::rows, Shape::qrows, Shape::frows, Shape::heads, 0, Shape::loc, true>);
++            if constexpr (C == 128 || C == 256) if (two16_ & (C / 64)) { launch(Pair16Two<C>{}); return; }
++            launch(Shape{});
 +        }
 +    }
 +    // `up`: the up linear of level l - 1 runs on the block's output in the same kernel, into up_scratch_.
@@ -4407,6 +4546,8 @@ index 25f8092..617fee0 100644
 +#else
 +        ptx_k8_ = sm < 80;
 +#endif
++        ptx_fold_ = ptx_k8_;   // r5/hmid: measured on machine A, -0.08 to -0.10 ms with the m16n8k8 kernels, nothing with the m16n8k16 ones
++        if (const char* v = plan_.env("NR_PTX_FOLD")) ptx_fold_ = std::atoi(v) != 0;
 +        const unsigned tokens = static_cast<unsigned>(geometry_.padded_width * geometry_.padded_height / 4096), c = 1024;
 +        unsigned rows = tokens;
 +        auto load = [&](int slot, const char* family, unsigned n, unsigned k, const char* fallback, const char* stage) {
@@ -4442,16 +4583,16 @@ index 25f8092..617fee0 100644
 +                load(PTX_L_RES, "frag_res_k8", w, w, "gemm_frag_f16_k8_128x64_staged_res_ptx", "512 channels: contract and projection, + residual * gain");
 +                load(PTX_L_SPLIT, "split_l4_k8", 64, 256, "mlp_split_l4_lr_f16_k8_ptx", "512 channels: grouped expand, activation, mid");
 +                load(PTX_L_WINDOW, "window_attention_k8", w, 32, "window_attn_f16_k8_f16acc_ptx", "512 channels: window attention");
-+                load(PTX_L_DW, "dwconv3x3_k8", w, 9, "dwconv3x3_lr_f16x2_ptx", "512 channels: depthwise 3x3");
++                load(PTX_L_DW, "dwconv3x3_k8", w, 9, "dwconv3x3_lr_f16x2_rows_ptx", "512 channels: depthwise 3x3");
 +            } else {
 +                load(PTX_L_GEMM, "gemm_f16", w, w, "gemm_f16_64x128x32_k16_f16acc_ptx", "512 channels: expand, value, down and up linears");
 +                load(PTX_L_QKV, "wide_qkv_f16", 3 * w, w, "gemm_wide_f16_144x128_ptx", "512 channels: QKV");
 +                load(PTX_L_RES, "wide_project_f16", w, w, "gemm_wide_f16_96x128_res_ptx", "512 channels: contract and projection, + residual * gain");
 +                load(PTX_L_SPLIT, "split_l4_f16", 64, 256, "mlp_split_l4_f16_k16_f16acc_ptx", "512 channels: grouped expand, activation, mid");
 +                load(PTX_L_WINDOW, "window_attention_f16", w, 32, "window_attn_f16_k16_f16acc_ptx", "512 channels: window attention");
-+                load(PTX_L_DW, "dwconv3x3_f16", w, 9, "dwconv3x3_f16x2_ptx", "512 channels: depthwise 3x3");
++                load(PTX_L_DW, "dwconv3x3_f16", w, 9, "dwconv3x3_f16x2_rows_ptx", "512 channels: depthwise 3x3");
 +            }
-+            load(PTX_L_MERGE, "upsample_add_f16", w, 0, "upsample_add_f16_ptx", "512 channels: decoder merge (upsample + skip * gain)");
++            load(PTX_L_MERGE, "upsample_add_f16", w, 0, "upsample_add_f16_rows_ptx", "512 channels: decoder merge (upsample + skip * gain)");
 +        }
 +        // m2/p16: the levels of 256, 128 and 64 channels as nr-dropin's record_v2_net() runs them (NR_PTX 8, 16, 32).
 +        for (int l = levels - 2; l >= 1; --l) {
@@ -4467,13 +4608,14 @@ index 25f8092..617fee0 100644
 +            if (w == 256) {
 +                // v2_gemm(): on the m16n8k16 path the wide tile with a residual is 192 rows from 8192 rows on, 96 below
 +                add(P16_EXPMID, k8 ? "expmid_k8" : "expmid_f16", 4 * w, w, k8 ? "ffn_expmid_frag_f16_k8_ptx" : "ffn_expmid_f16_k16_ptx", "expand, activation, grouped mid");
++                if (ptx_folds(l)) add(P16_EXPMID_FOLD, k8 ? "expmid_fold_k8" : "expmid_fold_f16", 4 * w, w / 2, k8 ? "ffn_expmid_frag_fold_f16_k8_ptx" : "ffn_expmid_fold_f16_k16_ptx", "the first block of the encoder: expand * down on the pooled field, activation, grouped mid");
 +                add(P16_GEMM, k8 ? "frag_plain_k8" : "gemm_f16", w, w, k8 ? "gemm_frag_f16_k8_128x64_staged_ptx" : "gemm_f16_64x128x32_k16_f16acc_ptx", "value");
 +                add(P16_QKV, k8 ? "frag_plain_k8" : "wide_qkv_f16", 3 * w, w, k8 ? "gemm_frag_f16_k8_128x64_staged_ptx" : "gemm_wide_f16_144x128_ptx", "QKV");
 +                add(P16_RES, k8 ? "frag_res_k8" : "wide_project_f16", w, w,
 +                    k8 ? "gemm_frag_f16_k8_128x64_staged_res_ptx" : rows >= 8192 ? "gemm_wide_f16_192x128_res_ptx" : "gemm_wide_f16_96x128_res_ptx", "contract and projection, + residual * gain");
 +                add(P16_WINDOW, k8 ? "window_attention_k8" : "window_attention_f16", w, 32, k8 ? "window_attn_f16_k8_f16acc_ptx" : "window_attn_f16_k16_f16acc_ptx", "window attention");
-+                add(P16_DW, k8 ? "dwconv3x3_k8" : "dwconv3x3_f16", w, 9, k8 ? "dwconv3x3_lr_f16x2_ptx" : "dwconv3x3_f16x2_ptx", "depthwise 3x3");
-+                add(P16_MERGE, "upsample_add_f16", w, 0, "upsample_add_f16_ptx", "decoder merge (upsample + skip * gain)");
++                add(P16_DW, k8 ? "dwconv3x3_k8" : "dwconv3x3_f16", w, 9, k8 ? "dwconv3x3_lr_f16x2_rows_ptx" : "dwconv3x3_f16x2_rows_ptx", "depthwise 3x3");
++                add(P16_MERGE, "upsample_add_f16", w, 0, "upsample_add_f16_rows_ptx", "decoder merge (upsample + skip * gain)");
 +            } else {
 +                // v2_row_block(): the feed-forward with what follows it in one row kernel; the decoder's first block merges too
 +                const std::string cw = "c" + std::to_string(w), follow = w == 128 ? "_qkv_" : "_";
@@ -4608,7 +4750,23 @@ index 25f8092..617fee0 100644
 +        }
 +        mark(std::string(low ? "merge + " : "") + "window c=" + std::to_string(c) + " block (ptx)");
 +    }
-+    void ptx_block(const Half* in, Half* out, int w, int h, const Layer& layer) {
++    // r5/hmid, NR_PTX_FOLD: the window block of the encoder at 512 and 256 channels on nr-dropin's kernels reads the pooled field in
++    // front of the down linear through one matrix expand * down, as window_pair16 does (IN 5): half the k steps of its expand.
++    bool ptx_folds(int l) const {
++        return ptx_fold_ && l >= levels - 2 && l < levels && ptx_level(l) && (mid16_ & 10) == 10;
++    }
++    // Behind prepare_resample(), which makes the matrix.
++    void ptx_prepare_fold() {
++        for (int l = levels - 2; l < levels; ++l) {
++            if (!ptx_folds(l)) continue;
++            if (!expand_down_natural_[l]) throw std::runtime_error("NR_PTX_FOLD: no expand * down matrix for this level (NR_MID16_FOLD?)");
++            const int c = 32 << l;
++            ptx_fold_w_[l] = ptx_weights(expand_down_natural_[l], c == 512 ? c : 4 * c, c / 2);
++            if (l == levels - 2) ptx_fold_down_[l] = ptx_weights(down_[l - 1], c, c / 2);
++        }
++    }
++    // `pooled`: that field, [w * h][channels / 2]; `folded`: the matrix.
++    void ptx_block(const Half* in, Half* out, int w, int h, const Layer& layer, const Half* pooled = nullptr, const Half* folded = nullptr) {
 +        const ptx::Modules& kernels = resources_.ptx;
 +        const unsigned m = static_cast<unsigned>(w * h), c = static_cast<unsigned>(layer.channels), heads = c / 32, groups = 8;
 +        const unsigned width = static_cast<unsigned>(w), height = static_cast<unsigned>(h);
@@ -4617,12 +4775,14 @@ index 25f8092..617fee0 100644
 +            // m2/p16: v2_block() below 512 channels: expand, activation and grouped mid in one kernel.
 +            const auto& k = p16_k_[levels - 2];
 +            Half *t = p16_t_, *y = p16_y_, *b = p16_b_;
-+            if (ptx_k8_) kernels.launch(k[P16_EXPMID], stream(), c / 32, (m + 127) / 128, 1, in, layer.xexpand, layer.xmid, t, m, c);
++            if (folded && ptx_k8_) kernels.launch(k[P16_EXPMID_FOLD], stream(), c / 32, (m + 127) / 128, 1, pooled, folded, layer.xmid, t, m, c, c / 2);
++            else if (folded) kernels.launch(k[P16_EXPMID_FOLD], stream(), (m + 127) / 128, c / 32, 1, pooled, folded, layer.xmid, t, m, c, c / 2);
++            else if (ptx_k8_) kernels.launch(k[P16_EXPMID], stream(), c / 32, (m + 127) / 128, 1, in, layer.xexpand, layer.xmid, t, m, c);
 +            else kernels.launch(k[P16_EXPMID], stream(), (m + 127) / 128, c / 32, 1, in, layer.xexpand, layer.xmid, t, m, c);
 +            kernels.product(k[P16_RES], stream(), t, layer.xcontract, y, m, c, c, c, 1, in, layer.ffn_gain);
 +            if (layer.dwconv) {
 +                kernels.product(k[P16_GEMM], stream(), y, layer.xvalue, t, m, c, c, c);
-+                kernels.launch(k[P16_DW], stream(), (m * (c / 8) + 255) / 256, 1, 1, t, layer.dwconv, b, width, height, c);
++                kernels.launch_rows(k[P16_DW], stream(), (m * (c / 8) + 255) / 256, height, t, layer.dwconv, b, width, height, c);
 +                kernels.product(k[P16_RES], stream(), b, layer.xproject, out, m, c, c, c, 1, y, layer.attention_gain);
 +                mark("dwconv c=256 block (ptx)");
 +            } else {
@@ -4637,12 +4797,13 @@ index 25f8092..617fee0 100644
 +            return;
 +        }
 +        Half *t = scratch_[0], *y = scratch_[1], *b = scratch_[2];
-+        kernels.product(ptx_k_[PTX_L_GEMM], stream(), in, layer.xexpand, t, m, c, c, c);
++        if (folded) kernels.product(ptx_k_[PTX_L_GEMM], stream(), pooled, folded, t, m, c, c / 2, c / 2);
++        else kernels.product(ptx_k_[PTX_L_GEMM], stream(), in, layer.xexpand, t, m, c, c, c);
 +        kernels.launch(ptx_k_[PTX_L_SPLIT], stream(), (m + 127) / 128, groups, 1, t, layer.expand_grouped, layer.mid, t, m, groups);
 +        kernels.product(ptx_k_[PTX_L_RES], stream(), t, layer.xcontract, y, m, c, c, c, 1, in, layer.ffn_gain);
 +        if (layer.dwconv) {
 +            kernels.product(ptx_k_[PTX_L_GEMM], stream(), y, layer.xvalue, t, m, c, c, c);
-+            kernels.launch(ptx_k_[PTX_L_DW], stream(), (m * (c / 8) + 255) / 256, 1, 1, t, layer.dwconv, b, width, height, c);
++            kernels.launch_rows(ptx_k_[PTX_L_DW], stream(), (m * (c / 8) + 255) / 256, height, t, layer.dwconv, b, width, height, c);
 +            kernels.product(ptx_k_[PTX_L_RES], stream(), b, layer.xproject, out, m, c, c, c, 1, y, layer.attention_gain);
 +            mark("dwconv c=512 block (ptx)");
 +        } else {
@@ -4836,7 +4997,8 @@ index 25f8092..617fee0 100644
 +        // V1: the blocks of level 0 two by two (duo32.cuh). The state between encoder and decoder and the up linear's
 +        // result then are in fragment order; the pooled field is the 64-channel window kernel's input (NR_PAIR 1, 2, 4, 32).
 +        auto one_term = [](const Layer& layer) { return layer.one.table && layer.terms32 == 111; };
-+        duo_level0_ = duo_ && fp8_ && fragment_order && onepass_pool_ && bilinear_ && !(rs_old_ & 12) && (pair_ & 38) == 38 &&
++        // r5/narrow: (narrow16.cuh) the decoder pair between 16-channel states, when `last` reads one; the encoder's are launched alone.
++        duo_level0_ = duo_ && (!narrow_on_ || narrow_late_) && fp8_ && fragment_order && onepass_pool_ && bilinear_ && !(rs_old_ & 12) && (pair_ & 38) == 38 &&
 +            wdown_[0].w && fup_[0].w && can_pair(enc_[1]) && can_pair(dec_[1]) &&
 +            one_term(enc_[0][0]) && one_term(enc_[0][1]) && one_term(dec_[0][0]) && one_term(dec_[0][1]);
 +        // The full-resolution skip from `first` to `last` is stored as E4M3 bytes (bits 2 and 3 of `order`): half the
@@ -4855,19 +5017,24 @@ index 25f8092..617fee0 100644
 +            // NR_V2_EDGE bit 1: the 16-byte feature field (features_h16 is built on feat32.cuh, hence near_padding).
 +            // Not at half resolution: half_features writes the 32-byte pixel (edge16_ is 0 there, initialize).
 +            compact16_ = !fp8_ && !half_ && (edge16_ & 1) && near_padding && first_.one16.lift_table != nullptr && edge16_shape();
++            direct16_ = narrow16_on_ && (narrow16_mask_ & 2);   // r5/h32: `first` reads the picture and the warped history itself
 +            // halfres.cuh: the mean of 2x2 pixels of the picture and of its warped history, in the path's own feature pixel.
 +            if (half_ && fp8_) half_features<true><<<blocks(w * h), threads, 0, stream()>>>(frame_, picture_, geometry_, history_, warped_, features_);
 +            else if (half_) half_features<false><<<blocks(w * h), threads, 0, stream()>>>(frame_, picture_, geometry_, history_, warped_, features_);
 +            else if (fp8_ && near_padding && (edge_ & 8)) features16_edge<true><<<blocks(w * h), threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, bytes(features_), 0);
 +            else if (fp8_ && near_padding && (edge_ & 1)) features16_edge<false><<<blocks(w * h), threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, bytes(features_), 0);
 +            else if (fp8_) features16<<<blocks(w * h), threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, bytes(features_), 0);
++            else if (direct16_) warp_h<<<output_grid, threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, nullptr, 0);   // r5/h32
 +            else if (compact16_) features_h16<<<blocks(w * h), threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, bytes(features_), 0);
 +            else features_h<<<blocks(w * h), threads, 0, stream()>>>(frame_, geometry_, conditioning_, history_, warped_, features_);
 +            mark("io: warp, features");
 +            // The 32-channel states between the one-pass kernels are in fragment order (onepass32.cuh, `order`):
 +            // bit 0 set: natural channel order in, bit 1: natural order out. Only the state that the down linear
 +            // and the decoder's first merge read (behind the encoder's second block) keeps the natural order.
-+            if ((edge_ & 2) && skip8 && first_.terms32 == 111 && first_.one.lift_table) {
++            if (narrow_on_) {   // r5/narrow
++                launch_narrow(0, 3, features_, full_, states_[0], w, h);
++                first_done = pooled0 = true;
++            } else if ((edge_ & 2) && skip8 && first_.terms32 == 111 && first_.one.lift_table) {
 +                // edges32.cuh: the default path's shape, one E4M3 term per weight and an E4M3 skip in fragment order.
 +                constexpr int W = 4;
 +                first32_e4<W><<<dim3(blocks(w, 16 * W - 4), blocks(h, onepass_band_)), 32 * W, 0, stream()>>>(
@@ -4875,6 +5042,10 @@ index 25f8092..617fee0 100644
 +                mark("dwconv c=32 one pass " + std::to_string(w) + "x" + std::to_string(h) + " + lift, pool (edges)");
 +                first_done = pooled0 = true;
 +            }
++            if (narrow16_on_) {   // r5/h32
++                launch_narrow16(0, 3, direct16_ ? warped_ : features_, full_, states_[0], nullptr, w, h, h);
++                first_done = pooled0 = true;
++            }   // r5/h32
 +            if (!first_done) first_done = pooled0 = onepass32(full_, dw_a_, w, h, first_, nullptr, states_[0], features_, {}, 0, fragment_order ? (skip8 ? 4 : 0) | (ptx32_stage_ & 64 ? 16 : 0) : 3);   // m2/p32: bit 16, the pooled field in natural order
 +            if (!first_done) throw std::runtime_error("the lift stage of the first block is not available");
 +        }
@@ -4914,12 +5085,27 @@ index 25f8092..617fee0 100644
 +            // MODE 2) and the 64-channel window kernel reads that instead of pooling the 35 MB state itself.
 +            const bool will_fold = fused_down && (pair_ & 2) && l + 1 < levels && wdown_[l].w && can_pair(enc_[l + 1]) && !ptx8_level(l + 1);   // m2/p8: its own down linear
 +            const bool pool_for_pair = l == 0 && (pair_ & 32) && will_fold;
++            if (l == 0 && narrow_on_) {   // r5/narrow
++                if (duo_ && narrow_pair_) launch_narrow_pair(states_[0], alt0_, pool_, w, h);
++                else {
++                    launch_narrow(1, 0, states_[0], alt0_, nullptr, w, h);
++                    launch_narrow(2, 2, alt0_, states_[0], pool_, w, h);
++                }
++                pooled = true;
++            } else   // r5/narrow
 +            if (ptx8_level(l)) ptx8_encode(w, h);   // m2/p8: NR_PTX8 bit 2, the level's two blocks on nr-dropin's FP8 kernels
 +            else   // m2/p8
-+            if (ptx_level(l)) for (const auto& block : enc_[l]) ptx_block(states_[l], states_[l], w, h, block);   // NR_PTX bit 4 (ptx.cuh)
++            if (ptx_level(l)) for (const auto& block : enc_[l]) {   // NR_PTX bit 4 (ptx.cuh)
++                const bool fold = ptx_folds(l) && &block == &enc_[l].front();   // r5/hmid
++                ptx_block(states_[l], states_[l], w, h, block, fold ? pool_ : nullptr, fold ? ptx_fold_w_[l] : nullptr);
++            }
 +            else if (can_pair(enc_[l])) pair_level(l, w, h, enc_[l], down_pending ? (pooled_pair ? 4 : 1) : 0, nullptr);
 +            else if (can_pair16(enc_[l])) pair16_level(l, w, h, enc_[l], down16_pending ? 1 : 0, false, pooled16);
 +            else if (down_pending) throw std::runtime_error("the down linear was left to a window kernel that does not run");
++            else if (l == 0 && narrow16_on_) {   // r5/h32
++                encode_narrow16(w, h);
++                pooled = true;
++            }   // r5/h32
 +            else if (l == 0 && duo_level0_) {
 +                duo32(states_[0], alt0_, w, h, enc_[0], pool_, nullptr, nullptr, 0);
 +                pooled = true;
@@ -4954,6 +5140,14 @@ index 25f8092..617fee0 100644
 +                continue;
 +            }
 +            // FP8 (NATIVE §N9): the state is E4M3 from 64 channels up and FP16 at 32 channels.
++            if (!pooled && !fp8_ && l + 1 == levels - 2 && ptx_folds(l + 1)) {   // r5/hmid: 256 channels, the pooled field kept for the block's expand
++                pool2_f16<<<blocks(w * h * c / 4 / 8), threads, 0, stream()>>>(states_[l], pool_, w, h, c);
++                w /= 2;
++                h /= 2;
++                resources_.ptx.product(p16_k_[l + 1][P16_GEMM], stream(), pool_, ptx_fold_down_[l + 1], states_[l + 1], static_cast<unsigned>(w * h), 2 * c, c, c);
++                mark("resample: pool + down c=" + std::to_string(c) + " (ptx, folded)");
++                continue;
++            }
 +            if (!pooled && !fp8_ && ptx_level(l + 1) && l + 1 < levels - 1) {
 +                // m2/p16: 2x2 average and down linear in one of nr-dropin's row kernels, from the state in natural order
 +                w /= 2;
@@ -5044,7 +5238,7 @@ index 25f8092..617fee0 100644
 +                // its output), the first block from there into the state, the second in place.
 +                const unsigned width = static_cast<unsigned>(w), height = static_cast<unsigned>(h), channels = static_cast<unsigned>(c), no_gain = 0;
 +                const void* none = nullptr;
-+                resources_.ptx.launch(l == levels - 1 ? ptx_k_[PTX_L_MERGE] : p16_k_[l][P16_MERGE], stream(), (width * height * (channels / 8) + 255) / 256, 1, 1,   // m2/p16: 256 channels too
++                resources_.ptx.launch_rows(l == levels - 1 ? ptx_k_[PTX_L_MERGE] : p16_k_[l][P16_MERGE], stream(), (width * height * (channels / 8) + 255) / 256, height,   // m2/p16: 256 channels too
 +                                      up_scratch_, states_[l], skip_gain_[l], none, pool_, width, height, channels, no_gain);
 +                mark("resample: merge c=" + std::to_string(c) + " (ptx)");
 +                ptx_block(pool_, states_[l], w, h, dec_[l][0]);
@@ -5060,7 +5254,11 @@ index 25f8092..617fee0 100644
 +            } else if (l == 0 && (ptx32_stage_ & 64)) {   // m2/p32
 +                ptx32_decoder(w, h);
 +            } else for (const auto& block : dec_[l]) {
-+                const Merge32 merge{merged && &block == &dec_[l].front() ? up_scratch_ : nullptr, skip_gain_[l], nullptr};
++                Merge32 merge{merged && &block == &dec_[l].front() ? up_scratch_ : nullptr, skip_gain_[l], nullptr};
++                if (l == 0 && narrow_on_ && merge.low) {   // r5/narrow
++                    merge.skip_gain = narrow_gain_[1];
++                    merge.narrow = narrow_skip_[1];
++                }
 +                // Level 0: `last` reads low rows up to (height - 1) / 2 + 1, and each block one row more than it writes.
 +                const int needed = l == 0 ? (geometry_.height - 1) / 2 + 2 + static_cast<int>(&dec_[l].back() - &block) : 0;
 +                const int order = l == 0 && fragment_order ? (&block == &dec_[l].front() ? (fragment_level0 ? 32 : 1) : 0) : 3;
@@ -5069,7 +5267,11 @@ index 25f8092..617fee0 100644
 +        }
 +        w *= 2;
 +        h *= 2;
-+        const Merge32 final_merge{onepass_merge_ && has32(last_) ? states_[0] : nullptr, full_gain_, main_gain_};
++        Merge32 final_merge{onepass_merge_ && has32(last_) ? states_[0] : nullptr, full_gain_, main_gain_};
++        if (narrow_on_) {   // r5/narrow
++            final_merge.skip_gain = narrow_gain_[0];
++            final_merge.narrow = narrow_skip_[0];
++        }
 +        if (!final_merge.low) {
 +            merge_up(states_[0], full_, w, h, 32, full_gain_, main_gain_);
 +            mark("resample: final merge");
@@ -5085,7 +5287,7 @@ index 25f8092..617fee0 100644
 +        // NR_ONEPASS_COMPOSE=1: the compose as well, in the same kernel (measured slower: off by default).
 +        const bool composed = ((onepass_compose_ && !old_io && last_.one.head_table) || composed16()) && !half_;
 +        const Compose32 compose_stage{composed ? frame_ : nullptr, geometry_, conditioning_, warped_, history_};
-+        if ((edge_ & 4) && !half_ && skip8 && !old_io && !composed && last_.terms32 == 111 && last_.one.head_table && final_merge.low && final_merge.up_gain) {
++        if ((edge_ & 4) && !narrow_on_ && !half_ && skip8 && !old_io && !composed && last_.terms32 == 111 && last_.one.head_table && final_merge.low && final_merge.up_gain) {
 +            // edges32.cuh: merge, `last`, head and compose in one kernel, over the picture's rows, an even number of them per CTA.
 +            constexpr int W = 4;
 +            const int bands = blocks(geometry_.height, onepass_band_), band = blocks(geometry_.height, 2 * bands) * 2;
@@ -5096,7 +5298,28 @@ index 25f8092..617fee0 100644
 +            check(cudaGetLastError(), "record CUDA network");
 +            return;
 +        }
-+        const bool head_done = onepass32(full_, dw_a_, w, h, last_, head_, nullptr, nullptr, final_merge, geometry_.height, fragment_order ? (skip8 ? 8 : 0) | (ptx32_stage_ & 64 ? 32 : 0) : 3, compose_stage);   // m2/p32: bit 32, the low rows in natural order
++        if (narrow16_on_) {   // r5/h32
++            launch_narrow16(3, 1, full_, nullptr, nullptr, states_[0], w, h, geometry_.height);
++            check(cudaGetLastError(), "record CUDA network");
++            return;
++        }   // r5/h32
++        // r5/narrow
++        if (narrow_late_ && !half_ && (edge_ & 4) && !old_io && (narrow_tiles_[3] == 8 || narrow_tiles_[3] == 12)) {
++            // last16.cuh: merge, `last`, head and compose in one kernel, over the picture's rows, an even number of them per CTA.
++            constexpr int W = 4;
++            const int bands = blocks(geometry_.height, narrow_band_ ? narrow_band_ : 72), band = blocks(geometry_.height, 2 * bands) * 2;
++            auto run = [&](auto kernel) {
++                kernel<<<dim3(blocks(w, 16 * W - 2), bands), 32 * W, 0, stream()>>>(
++                    resources_.texture(full_, size_t(w) * h * 16, 1), resources_.texture(states_[0], size_t(w) * h / 4 * 32, 2), w, h, 0, band,
++                    narrow_[3], narrow_taps_, Compose32{frame_, geometry_, conditioning_, warped_, history_});
++            };
++            if (narrow_tiles_[3] == 8) run(last16_e4<W, 8>); else run(last16_e4<W, 12>);
++            mark("narrow c=16 " + std::to_string(w) + "x" + std::to_string(h) + " last + merge + head + compose");
++            check(cudaGetLastError(), "record CUDA network");
++            return;
++        }
++        if (narrow_late_) launch_narrow(3, 5, full_, head_, nullptr, w, h, states_[0], geometry_.height);
++        const bool head_done = narrow_late_ || onepass32(full_, dw_a_, w, h, last_, head_, nullptr, nullptr, final_merge, geometry_.height, fragment_order ? (skip8 ? 8 : 0) | (ptx32_stage_ & 64 ? 32 : 0) : 3, compose_stage);   // m2/p32: bit 32, the low rows in natural order
 +        if (!head_done && !onepass32(full_, dw_a_, w, h, last_, nullptr, nullptr, nullptr, final_merge)) transform(full_, w, h, last_);
 +        if (half_) {
 +            // halfres.cuh: the head's four channels enlarged two times, then the compose on the full picture.
@@ -5153,7 +5376,9 @@ index 25f8092..617fee0 100644
 +                {"window_pair_e4", flow::sizes_of(window_pair_e4<64, PairShape<64>::warps, PairShape<64>::rows, PairShape<64>::qrows, PairShape<64>::heads, 3, true, 2, PairShape<64>::frows>)},
 +                {"dw_g", flow::sizes_of(dw_g<64, MidShape<64>::dw_r, MidShape<64>::dw_u, 1>)},
 +                {"first32_e4", flow::sizes_of(first32_e4<4>)}, {"last32_e4", flow::sizes_of(last32_e4<4>)},
-+                {"duo32_e4", flow::sizes_of(duo32_e4<4, 1, 1>)}, {"dw_b", flow::sizes_of(dw_b<64, 4, 2, 16>)}};
++                {"duo32_e4", flow::sizes_of(duo32_e4<4, 1, 1>)}, {"dw_b", flow::sizes_of(dw_b<64, 4, 2, 16>)},
++                // r5/narrow
++                {"enc16_e4", flow::sizes_of(enc16_e4<4, 6>)}, {"narrow16_e4", flow::sizes_of(narrow16_e4<4, 6, 0>)}, {"last16_e4", flow::sizes_of(last16_e4<4, 12>)}};
 +            std::vector<flow::Kernel> chain = flow::read_chain(reinterpret_cast<CUgraph>(resources_.graph), signatures);
 +            const auto known = std::count_if(chain.begin(), chain.end(), [](const flow::Kernel& k) { return k.kind != flow::OTHER; });
 +            if (known < 2) return false;
@@ -5162,6 +5387,9 @@ index 25f8092..617fee0 100644
 +                           [this](const void* data, size_t bytes) { return static_cast<CUtexObject>(resources_.texture(data, bytes)); });
 +            flow::Options options;
 +            options.bands = flow_bands_;
++            // r5/v1: NR_FLOW_END=<percent>: where the first band of a run of kernels ends (flow::Options::first_end). 20 on this path.
++            options.first_end = 0.2f;
++            if (const char* v = plan_.env("NR_FLOW_END")) options.first_end = std::min(90, std::max(5, std::atoi(v))) / 100.f;
 +            // NR_FLOW_DUO=<bands>:<share>:<skew>, for measurements: the bands of duo32_e4 (flow::Options)
 +            if (const char* v = plan_.env("NR_FLOW_DUO")) std::sscanf(v, "%d:%d:%d", &options.duo_bands, &options.duo_share, &options.duo_skew);
 +            // NR_FLOW_DOWN, NR_FLOW_UP = six numbers: bands per level on the way down (full resolution, half, 64 to 512 channels)
@@ -5189,7 +5417,9 @@ index 25f8092..617fee0 100644
 +            const std::vector<flow::Signature> signatures{
 +                {"features_h16", flow::sizes_of(features_h16)}, {"compose4", flow::sizes_of(compose4)},
 +                {"onepass32_h", flow::sizes_of(onepass32_h<4, 0, 0, 0, 0>)},
-+                {"window_pair16", flow::sizes_of(window_pair16<64, Pair16Shape<64>::warps, Pair16Shape<64>::rows, Pair16Shape<64>::qrows, Pair16Shape<64>::frows, Pair16Shape<64>::heads, 3, Pair16Shape<64>::loc, true>)},
++                {"narrow16_h", flow::sizes_of(narrow16_h<4, 6, 0>)}, {"enc16_h", flow::sizes_of(enc16_h<4>)}, {"warp_h", flow::sizes_of(warp_h)},   // r5/h32
++                {"window_pair16", flow::sizes_of(window_pair16<64, Pair16Shape<64>::warps, Pair16Shape<64>::rows, Pair16Shape<64>::qrows, Pair16Shape<64>::frows, Pair16Shape<64>::heads, 3, Pair16Shape<64>::loc, true, Pair16Shape<64>::windows>)},
++                {"window_duo16a", flow::sizes_of(window_duo16a<128, 8, 2, 1, 1, 1, 3, 2, true, 2>)}, {"window_duo16b", flow::sizes_of(window_duo16b<256, 8, 4, 2, 2, 2, 3, 2, true, 2>)},   // r5/hmid
 +                {"dw16", flow::sizes_of(dw16<64, Dw16Shape<64>::rows, Dw16Shape<64>::units, false>)},
 +                {"window_front16", flow::sizes_of(window_front16<256, Rows16Shape<256>::warps, 3>)},
 +                {"window_back16", flow::sizes_of(window_back16<256, Rows16Shape<256>::warps>)}};
@@ -5204,6 +5434,7 @@ index 25f8092..617fee0 100644
 +            options.bands = flow16_bands_;
 +            if (const char* v = std::getenv("NR_V2_FLOW_ROWS")) options.band_rows = std::max(8, std::atoi(v));
 +            if (const char* v = std::getenv("NR_V2_FLOW_FIRST")) options.first_end = static_cast<float>(std::atof(v));
++            if (const char* v = std::getenv("NR_PTX_FLOW")) options.token_bands = std::max(0, std::atoi(v));   // r5/hmid: bands of nr-dropin's 512 and 256-channel kernels (1: whole)
 +            flow::Plan plan = flow::plan(chain, options);
 +            resources_.replay = reinterpret_cast<cudaGraphExec_t>(flow::build(chain, plan));
 +            nrlog::line("graph: %zu kernels, %d of them in up to %d bands of rows: %zu launches", chain.size(), static_cast<int>(known), flow16_bands_, plan.records.size());
@@ -5220,7 +5451,9 @@ index 25f8092..617fee0 100644
 +        FrameData warm{nullptr, nullptr, nullptr, pitch, pitch, 0, 0, 0, 0.f, 0.f, 0, false, conditioning_.inverse_divisor};
 +        bind_params(warm);
 +        uint8_t* warm_image = nullptr;
-+        check(cudaMalloc(reinterpret_cast<void**>(&warm_image), size_t(pitch) * picture_.height), "allocate warm-up image");
++        // r5/selftune: a second engine's comes from its pool, and goes back there with the engine.
++        if (resources_.pool) warm_image = resources_.allocate<uint8_t>(size_t(pitch) * picture_.height);
++        else check(cudaMalloc(reinterpret_cast<void**>(&warm_image), size_t(pitch) * picture_.height), "allocate warm-up image");
 +        try {
 +            check(cudaMemsetAsync(warm_image, 0, size_t(pitch) * picture_.height, stream()), "clear warm-up image");
 +            warm.input = warm.output = warm_image;
@@ -5280,14 +5513,16 @@ index 25f8092..617fee0 100644
 +            if (const char* diag = std::getenv("NR_GDIAG")) global_diag(resources_.graph, stream(), std::atoi(diag));
 +            if (nodes && std::strcmp(nodes, "2") == 0) dump_node_stamps(resources_.graph, stream());
 +            if (nodes && std::strcmp(nodes, "3") == 0) dump_overlap(resources_.graph, stream());
++            variants::run(reinterpret_cast<CUgraph>(resources_.graph), stream());   // r5/tune-var: nothing without NR_VARIANTS
 +            if (!flow_replay()) check(cudaGraphInstantiate(&resources_.replay, resources_.graph, nullptr, nullptr, 0), "instantiate CUDA graph");
++            nrpace::step();   // r5/selftune
 +            check(cudaGraphLaunch(resources_.replay, stream()), "warm CUDA graph");
 +            check(cudaStreamSynchronize(stream()), "complete CUDA graph warm-up");
 +        } catch (...) {
-+            cudaFree(warm_image);
++            if (!resources_.pool) cudaFree(warm_image);
 +            throw;
 +        }
-+        check(cudaFree(warm_image), "release warm-up image");
++        if (!resources_.pool) check(cudaFree(warm_image), "release warm-up image");
 +    }
 +
 +    EngineResources resources_;
@@ -5358,8 +5593,10 @@ index 25f8092..617fee0 100644
 +    int pair16_pad_ = 0;   // NR_MID16_PAD (diagnostic): extra dynamic shared memory per window CTA
 +    int pair16_stop_ = 0;  // NR_MID16_STOP (diagnostic): window_pair16 returns after phase n
 +    std::array<const Half*, levels> udown_{}, uup_{};
++    std::array<const Half*, levels> expand_down_natural_{}, ptx_fold_w_{}, ptx_fold_down_{};   // r5/hmid (ptx_folds): the same in natural order; as nr-dropin's kernels read it, and the down linear
 +    std::array<const Half*, levels> expand_down_{};   // level l: (expand of its window block) * down_[l - 1], unit order
 +    uint4* pair16_scratch_ = nullptr;
++    int two16_ = 0;        // NR_V2_TWO
 +    int rows16_ = 0;                                 // NR_V2_ROWS
 +    int rows16_per_sm_[2] = {0, 0};                  // NR_V2_ROWS_CTAS: 512, 256 channels
 +    std::array<uint4*, levels> rows16_scratch_{};    // per level: the windows' slots of window_front16 and window_back16
@@ -5371,6 +5608,20 @@ index 25f8092..617fee0 100644
 +    bool profiling_ = false;
 +    bool bilinear_ = false, has_dwconv_ = false, dw_generic_ = false, generic_ = false, dw32_old_ = false;
 +    Half *dw_a_ = nullptr, *dw_b_ = nullptr, *zeros_ = nullptr;
++    // r5/narrow: from here to narrow_band_
++    nrnarrow::File narrow_file_;       // both paths; empty: no narrow network
++    Narrow16 narrow_[4]{};             // `first`, encoder.0.0, encoder.0.1, `last` (prepare_narrow)
++    Taps16 narrow_taps_{};              // of `last`
++    int narrow_tiles_[4] = {6, 6, 6, 0};   // tiles of 8 hidden units
++    bool narrow_late_ = false;
++    float narrow_factors_[2] = {1.f, 1.f};
++    const unsigned* narrow_skip_[2]{};  // skip matrices of `last` and decoder.0.0
++    const unsigned* narrow_skip_duo_ = nullptr;   // the second for duo32_e4, its rows in fragment order
++    const Half* narrow_gain_[2]{};
++    QW narrow_down_{};
++    bool narrow_on_ = false;
++    bool narrow_pair_ = true;  // enc16_e4 (NR_NARROW_PAIR=0, NR_DUO=0: two launches)
++    int narrow_band_ = 0;      // rows per CTA (NR_NARROW_BAND); 0: by kernel
 +    Half* alt0_ = nullptr;   // second half-resolution state for the one-pass 32-channel blocks
 +    bool duo_ = true, duo_level0_ = false;   // duo32.cuh; duo_level0_: it runs (set by pipeline)
 +    bool onepass_ = true, onepass_head_ = true, onepass_pool_ = true, onepass_lift_ = true, onepass_merge_ = true, onepass_rows_ = true, onepass_order_ = true, onepass_compose_ = false, onepass_skip8_ = true;
@@ -5380,6 +5631,17 @@ index 25f8092..617fee0 100644
 +    int edge16_ = 3;           // NR_V2_EDGE (onepass32_f16.cuh)
 +    int flow16_bands_ = 6;     // NR_V2_FLOW (flow.cuh on the FP16 path); 0: the captured chain
 +    size_t pair16_scratch_bytes_ = 0;   // of pair16_scratch_
++    // r5/h32: the narrow network's ends on the FP16 path (narrow16_host.cuh)
++    bool narrow16_on_ = false;
++    int narrow16_band_ = 0;        // NR_NARROW_BAND
++    int v2_wide_ = 0;              // NR_V2_WIDE
++    bool v2_fixed_ = true;         // NR_V2_FIXED
++    int narrow16_mask_ = 3;        // NR_V2_NARROW
++    bool direct16_ = false;        // its bit 2 in use (set by pipeline)
++    Narrow16H narrow16_[4]{};
++    const unsigned* narrow16_skip_ = nullptr;
++    std::array<float, 3> narrow16_factors_{};
++    // r5/h32
 +    bool compact16_ = false;   // the feature field is features_h16's (set by pipeline)
 +    int v2_band_ = 0, v2_place_ = -1, v2_warps_ = 4, v2_pad_ = 0;
 +    // Floor of the expand weights' peak in the one-pass blocks (NR_ONEPASS_EFLOOR): 16 gives a scale of at most 1.
@@ -5461,10 +5723,11 @@ index 25f8092..617fee0 100644
 +    Byte *p8_x8_ = nullptr, *p8_y8_ = nullptr, *p8_h8_ = nullptr, *p8_ctx8_ = nullptr;
 +    // m2/p16 (NR_PTX bits 8, 16, 32): per level l, the handles of its kernels; the down linear into it in fragment order;
 +    // the up linear of level l (handle and weights); the temporaries of a block.
-+    enum { P16_DOWN, P16_EXPMID, P16_GEMM, P16_QKV, P16_RES, P16_WINDOW, P16_DW, P16_MERGE,
++    enum { P16_DOWN, P16_EXPMID, P16_EXPMID_FOLD, P16_GEMM, P16_QKV, P16_RES, P16_WINDOW, P16_DW, P16_MERGE,
 +           P16_ROW, P16_ROW_VALUE, P16_ROW_UP, P16_DW_PROJECT, P16_WIN_BLOCK, P16_KINDS };
 +    std::array<std::array<int, P16_KINDS>, levels> p16_k_{};
 +    std::array<int, levels> p16_up_k_{};
++    bool ptx_fold_ = false;   // r5/hmid
 +    std::array<const Half*, levels> p16_down_w_{}, p16_up_w_{};
 +    Half *p16_t_ = nullptr, *p16_y_ = nullptr, *p16_b_ = nullptr, *p16_q_ = nullptr;
 +#ifdef NR_G16_PROBE
@@ -5482,8 +5745,9 @@ index 25f8092..617fee0 100644
 +#include "selftest.cuh"
 +} // namespace
 +
-+extern "C" int nr_create(const wchar_t* weights, int cuda_device, uint32_t width,
-+                         uint32_t height, void** engine) {
++// r5/tune-core: nr_create and nr_create_ex; `plan`: a plan in memory (nr.h), or null.
++static int create_engine(const wchar_t* weights, int cuda_device, uint32_t width,
++                         uint32_t height, const char* plan, void** engine) {
 +    if (engine) *engine = nullptr;
 +    try {
 +        if (!engine || !weights) throw std::runtime_error("missing arguments");
@@ -5500,10 +5764,12 @@ index 25f8092..617fee0 100644
 +        const auto started = std::chrono::steady_clock::now();
 +        std::unique_ptr<Engine> owned;
 +        if (const int chain = Fallback::level()) {   // NR_FALLBACK (fallback.cuh): the first rung that can be made, down to a plain copy
-+            owned = Fallback::create(weights, cuda_device, width, height, chain);
++            owned = Fallback::create(weights, cuda_device, width, height, chain, plan);
 +        } else {
 +            owned = std::make_unique<Engine>(cuda_device);
-+            owned->initialize(weights, width, height);
++            Choice choice;
++            choice.plan = plan;
++            owned->initialize(weights, width, height, choice);
 +        }
 +        owned->log_summary(weights, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 +        *engine = owned.release();
@@ -5519,6 +5785,92 @@ index 25f8092..617fee0 100644
 +        return 1;
 +    }
 +}
++
++// r5/tune-core
++extern "C" int nr_create(const wchar_t* weights, int cuda_device, uint32_t width, uint32_t height, void** engine) {
++    return create_engine(weights, cuda_device, width, height, nullptr, engine);
++}
++extern "C" int nr_create_ex(const wchar_t* weights, int cuda_device, uint32_t width, uint32_t height, const NrCreate* options, void** engine) {
++    if (options && (options->size != sizeof(NrCreate) || options->flags)) {
++        if (engine) *engine = nullptr;
++        last_error = "nr_create_ex: options of another size, or unknown flags";
++        return 1;
++    }
++    return create_engine(weights, cuda_device, width, height, options ? options->plan : nullptr, engine);
++}
++extern "C" const char* nr_plan_used(void* engine) {
++    thread_local std::string text;
++    try {
++        text = engine ? static_cast<Engine*>(engine)->plan_used() : std::string();
++    } catch (...) {
++        text.clear();
++    }
++    return text.c_str();
++}
++// r5/tune-core end
++
++// r5/selftune
++extern "C" int nr_create_like(void* like, const wchar_t* weights, const NrLike* options, void** engine) {
++    if (engine) *engine = nullptr;
++    try {
++        if (!like || !weights || !engine || !options || options->size != sizeof(NrLike)) throw std::runtime_error("nr_create_like: missing arguments");
++        nrlog::line("---- nr_create_like: a second engine beside a running one");
++        const nrpace::Scope paced({options->step, options->context, options->pool ? *static_cast<std::shared_ptr<nrpace::Pool>*>(options->pool) : nullptr});
++        const auto started = std::chrono::steady_clock::now();
++        std::unique_ptr<Engine> made = static_cast<Engine*>(like)->like(weights, options->plan ? options->plan : "");
++        made->log_summary(weights, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
++        *engine = made.release();
++        last_error.clear();
++        return 0;
++    } catch (const std::exception& error) {
++        last_error = error.what();
++        cudaGetLastError();
++        nrlog::line("nr_create_like: %s", error.what());
++        return 1;
++    } catch (...) {
++        last_error = "an exception that is not std::exception";
++        return 1;
++    }
++}
++extern "C" int nr_hand_over(void* from, void* to, uint32_t flags) {
++    try {
++        if (!from || !to || from == to) throw std::runtime_error("nr_hand_over: two engines are needed");
++        static_cast<Engine*>(from)->hand_over(*static_cast<Engine*>(to), flags);
++        last_error.clear();
++        return 0;
++    } catch (const std::exception& error) {
++        last_error = error.what();
++        return 1;
++    } catch (...) {
++        last_error = "an exception that is not std::exception";
++        return 1;
++    }
++}
++extern "C" void nr_destroy_paced(void* engine, const NrLike* options) {
++    const nrpace::Scope paced(options ? nrpace::Pace{options->step, options->context, nullptr} : nrpace::Pace{});
++    delete static_cast<Engine*>(engine);
++}
++extern "C" void* nr_pool_create(void) {
++    try { return new std::shared_ptr<nrpace::Pool>(std::make_shared<nrpace::Pool>()); } catch (...) { return nullptr; }
++}
++extern "C" uint64_t nr_pool_bytes(void* pool) { return pool ? (*static_cast<std::shared_ptr<nrpace::Pool>*>(pool))->total() : 0; }
++extern "C" int nr_pool_idle(void* pool) { return !pool || (*static_cast<std::shared_ptr<nrpace::Pool>*>(pool))->idle(); }
++extern "C" void nr_pool_destroy(void* pool, const NrLike* options) {
++    auto* held = static_cast<std::shared_ptr<nrpace::Pool>*>(pool);
++    if (!held) return;
++    if (held->use_count() == 1) while (void* chunk = (*held)->pop()) { if (options && options->step) options->step(options->context); cudaFree(chunk); }
++    delete held;   // an engine that serves from it keeps it
++}
++extern "C" uint32_t nr_history(void* engine, uint64_t* address) {
++    const auto* e = static_cast<Engine*>(engine);
++    if (address) *address = e ? e->history_address() : 0;
++    return e ? e->seed() : 0;
++}
++extern "C" const char* nr_driver_version(void) {
++    static const std::string text = nrplan::driver_version();
++    return text.c_str();
++}
++// r5/selftune end
 +
 +extern "C" void* nr_stream(void* engine) {
 +    return engine ? static_cast<Engine*>(engine)->stream() : nullptr;
@@ -6000,7 +6352,7 @@ index 9f82852..998dc9f 100644
 +__device__ __forceinline__ unsigned ld16(const Byte* p) { return *reinterpret_cast<const unsigned short*>(p); }
 +__device__ __forceinline__ void st16(Byte* p, unsigned v) { *reinterpret_cast<unsigned short*>(p) = static_cast<unsigned short>(v); }
 diff --git a/native/nr.h b/native/nr.h
-index 6031fb9..9a04f29 100644
+index 6031fb9..63f1108 100644
 --- a/native/nr.h
 +++ b/native/nr.h
 @@ -16,7 +16,7 @@
@@ -6028,7 +6380,7 @@ index 6031fb9..9a04f29 100644
  // Submit serially and keep frame allocations alive until the stream finishes.
  NR_API int nr_create(const wchar_t* weights, int cuda_device, uint32_t width,
                       uint32_t height, void** engine);
-@@ -43,6 +48,45 @@ NR_API int nr_enqueue(void* engine, const NrFrame* frame);
+@@ -43,6 +48,88 @@ NR_API int nr_enqueue(void* engine, const NrFrame* frame);
  NR_API void nr_destroy(void* engine);
  NR_API const char* nr_error(void);
  
@@ -6039,6 +6391,49 @@ index 6031fb9..9a04f29 100644
 +// The engine's plan build: what a line of compact_nr.plan means in this build (plan.cuh). A tuner writes it into the plan it
 +// makes ("build = <this text>"); an engine with another one does not use that file.
 +NR_API const char* nr_plan_build(void);
++
++// r5/tune-core: nr_create with a plan given in memory. For a tuner: one DLL in the process makes every candidate, with no copy of
++// it and no file. `plan`: the text of a compact_nr.plan (plan.cuh: its lines, its rules, its list of switches), used in place of the
++// file, whatever NR_PLAN says; "": no plan at all, the defaults; null: as nr_create, the file beside the DLL. As with the file, a switch
++// the environment sets is not taken from it. The text is read during the call and not kept. `options` null: nr_create.
++typedef struct NrCreate {
++    uint32_t size;       // sizeof(NrCreate)
++    uint32_t flags;      // 0
++    const char* plan;
++} NrCreate;
++NR_API int nr_create_ex(const wchar_t* weights, int cuda_device, uint32_t width, uint32_t height, const NrCreate* options, void** engine);
++
++// What this engine took from its plan, as on the log's "switches:" line ("; plan <file>: NR_FLOW=5; refused: ..."); empty without one.
++// Valid until this thread's next call of it.
++NR_API const char* nr_plan_used(void* engine);
++
++// r5/selftune: for a search of the plan while an engine runs (vodka_bridge.h, nr_d3d12_tune_*; NATIVE N17). Not for a host.
++// nr_create_like: a second engine of `like`'s device, size and path (no fallback chain: another path is a failure), with the plan
++// given as text ("": the defaults). `step` (may be null) is called on the creating thread ahead of every driver call that can hold up
++// another thread's launch; it returns when the call may be made, and not 0 gives the creation up.
++typedef struct NrLike {
++    uint32_t size;       // sizeof(NrLike)
++    uint32_t flags;      // 0
++    const char* plan;
++    int (*step)(void* context);
++    void* context;
++    void* pool;          // nr_pool_create: where the engine's memory comes from and goes back to; null: the driver
++} NrLike;
++NR_API int nr_create_like(void* like, const wchar_t* weights, const NrLike* options, void** engine);
++// Between two frames, on the thread that enqueues. NR_HAND_STATE: history (a copy on `from`'s stream), seed and parameters go to
++// `to`, whose next frame is then the one `from` would have made. NR_HAND_STREAM: the two exchange their streams, so that `to` runs
++// where `from` ran, in order behind it. NR_HAND_ROLE: they exchange whether a failed frame ends in a copy of the input.
++enum { NR_HAND_STATE = 1, NR_HAND_STREAM = 2, NR_HAND_ROLE = 4 };
++NR_API int nr_hand_over(void* from, void* to, uint32_t flags);
++NR_API void nr_destroy_paced(void* engine, const NrLike* options);   // nr_destroy with `step` ahead of every release
++// Card memory that is kept from one second engine to the next: allocating and freeing it is what holds the frame up. An engine that
++// serves from a pool keeps it; nr_pool_destroy then only lets go of it.
++NR_API void* nr_pool_create(void);
++NR_API uint64_t nr_pool_bytes(void* pool);
++NR_API int nr_pool_idle(void* pool);
++NR_API void nr_pool_destroy(void* pool, const NrLike* options);
++NR_API uint32_t nr_history(void* engine, uint64_t* address);         // the seed, and the history's address (4 halves a pixel)
++NR_API const char* nr_driver_version(void);                          // as a plan's `driver =` line; empty when not known
 +
 +// Self-test, for a tester with the DLL and the weights alone (never called by a host's frame path). For each path this DLL has on the
 +// card (FP8 where the card has it, then FP16) it makes an engine as nr_create would, with the same switches, and runs `frames` frames
@@ -6114,10 +6509,10 @@ index 15d5bf3..f0b9fc4 100644
      if args.width < 2 or args.height < 2 or args.frames < 3:
          parser.error("expected at least a 2x2 input and three frames")
 diff --git a/native/vodka_bridge.cpp b/native/vodka_bridge.cpp
-index 4daecf3..1153ab4 100644
+index 4daecf3..e659b5d 100644
 --- a/native/vodka_bridge.cpp
 +++ b/native/vodka_bridge.cpp
-@@ -1,391 +1,581 @@
+@@ -1,391 +1,974 @@
 -#include "vodka_bridge.h"
 -
 -#ifndef NOMINMAX
@@ -6520,6 +6915,7 @@ index 4daecf3..1153ab4 100644
 +#include <cuda_runtime_api.h>
 +
 +#include <algorithm>
++#include <atomic>   // r5/selftune
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
@@ -6686,6 +7082,9 @@ index 4daecf3..1153ab4 100644
 +    throw std::runtime_error("The D3D12 adapter has no matching CUDA device");
 +}
 +
++struct Tune;        // r5/selftune, at the end of this file
++struct Candidate;
++
 +struct Bridge {
 +    int ordinal = 0;
 +    uint32_t width = 0, height = 0, guide_width = 0, guide_height = 0;
@@ -6710,6 +7109,7 @@ index 4daecf3..1153ab4 100644
 +    bool log = false;
 +    uint32_t logged = 0, logged_flags = ~0u;
 +    float logged_intensity = -1.0f;
++    Tune* tune = nullptr;   // r5/selftune
 +
 +    // Takes the time of every span whose end the stream has passed.
 +    void collect() {
@@ -6815,8 +7215,9 @@ index 4daecf3..1153ab4 100644
 +uint32_t nr_d3d12_abi() { return 1; }
 +const char* nr_d3d12_error() { return last_error.c_str(); }
 +
-+int nr_d3d12_create(const wchar_t* weights, void* device_ptr, uint32_t width, uint32_t height,
-+                   uint32_t guide_width, uint32_t guide_height, void** result) {
++// r5/selftune: nr_d3d12_create, with a plan as text or null.
++static int create_bridge(const wchar_t* weights, void* device_ptr, uint32_t width, uint32_t height,
++                   uint32_t guide_width, uint32_t guide_height, const char* plan, void** result) {
 +    if (result) *result = nullptr;
 +    return attempt([&] {
 +        auto* device = static_cast<ID3D12Device*>(device_ptr);
@@ -6830,7 +7231,9 @@ index 4daecf3..1153ab4 100644
 +        bridge->height = height;
 +        bridge->guide_width = guide_width;
 +        bridge->guide_height = guide_height;
-+        if (nr_create(weights, bridge->ordinal, width, height, &bridge->engine))
++        const NrCreate planned{sizeof(NrCreate), 0, plan};   // r5/selftune
++        if (plan ? nr_create_ex(weights, bridge->ordinal, width, height, &planned, &bridge->engine)
++                 : nr_create(weights, bridge->ordinal, width, height, &bridge->engine))
 +            throw std::runtime_error(nr_error());
 +        bridge->stream = static_cast<cudaStream_t>(nr_stream(bridge->engine));
 +        bridge->input.create(device, width, height, 4);
@@ -6848,8 +7251,21 @@ index 4daecf3..1153ab4 100644
 +        *result = bridge.release();
 +    });
 +}
++int nr_d3d12_create(const wchar_t* weights, void* device, uint32_t width, uint32_t height,
++                   uint32_t guide_width, uint32_t guide_height, void** result) {
++    return create_bridge(weights, device, width, height, guide_width, guide_height, nullptr, result);
++}
 +
-+void nr_d3d12_destroy(void* bridge) { delete static_cast<Bridge*>(bridge); }
++static void release_tune(Bridge& bridge);   // r5/selftune
++void nr_d3d12_destroy(void* bridge) {
++    if (bridge && static_cast<Bridge*>(bridge)->tune) {
++        auto& of = *static_cast<Bridge*>(bridge);
++        cudaSetDevice(of.ordinal);
++        cudaStreamSynchronize(of.stream);
++        release_tune(of);
++    }
++    delete static_cast<Bridge*>(bridge);
++}
 +
 +void* nr_d3d12_input_fence(void* bridge) {
 +    return bridge ? static_cast<Bridge*>(bridge)->ready.fence.Get() : nullptr;
@@ -6886,11 +7302,12 @@ index 4daecf3..1153ab4 100644
 +    });
 +}
 +
-+int nr_d3d12_enqueue(void* opaque, uint64_t serial, uint32_t reset,
-+                    float motion_scale_x, float motion_scale_y) {
-+    return attempt([&] {
-+        if (!opaque) throw std::runtime_error("Missing native NR session");
-+        auto& bridge = *static_cast<Bridge*>(opaque);
++// r5/selftune: the body of nr_d3d12_enqueue; `tune` null: what it was before the search existed, call by call.
++static void begin_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t& mode, uint64_t serial, const NrFrame& frame);
++static int run_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t mode, NrFrame& frame);
++static void end_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t mode, NrFrame frame);
++static void enqueue_frame(Bridge& bridge, uint64_t serial, uint32_t reset, float motion_scale_x, float motion_scale_y,
++                          Tune* tune, Candidate* other, uint32_t mode) {
 +        if (serial <= bridge.last_serial)
 +            throw std::runtime_error("Native NR fence values must increase");
 +        check(cudaSetDevice(bridge.ordinal), "Select CUDA device");
@@ -6950,13 +7367,21 @@ index 4daecf3..1153ab4 100644
 +                         !!(frame.flags & NR_INTENSITY), frame.intensity, frame.size);
 +            std::fflush(stderr);
 +        }
-+        if (nr_enqueue(bridge.engine, &frame))
++        if (tune) begin_tuned(bridge, *tune, other, mode, serial, frame);
++        if (tune ? run_tuned(bridge, *tune, other, mode, frame) : nr_enqueue(bridge.engine, &frame))
 +            throw std::runtime_error(nr_error());
 +        if (span && cudaEventRecord(span->end, bridge.stream) == cudaSuccess) span->pending = true;
 +        cudaExternalSemaphoreSignalParams signal{};
 +        signal.params.fence.value = serial;
 +        check(cudaSignalExternalSemaphoresAsync(&bridge.done.semaphore, &signal, 1, bridge.stream),
 +              "Signal CUDA output");
++        if (tune) end_tuned(bridge, *tune, other, mode, frame);
++}
++int nr_d3d12_enqueue(void* opaque, uint64_t serial, uint32_t reset,
++                    float motion_scale_x, float motion_scale_y) {
++    return attempt([&] {
++        if (!opaque) throw std::runtime_error("Missing native NR session");
++        enqueue_frame(*static_cast<Bridge*>(opaque), serial, reset, motion_scale_x, motion_scale_y, nullptr, nullptr, 0);
 +    });
 +}
 +
@@ -7089,11 +7514,374 @@ index 4daecf3..1153ab4 100644
 +        }
 +    });
 +}
++
++// ---- r5/selftune: a search of the plan while frames run (vodka_bridge.h) ---------------------------------------------------
++
++namespace {
++double steady_ms() {
++    static const double tick = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / double(f.QuadPart); }();
++    LARGE_INTEGER t;
++    QueryPerformanceCounter(&t);
++    return tick * double(t.QuadPart);
++}
++
++// Adds to *count how many 32-bit words of two pitched fields differ.
++const char differ_ptx[] = R"ptx(
++.version 6.4
++.target sm_75
++.address_size 64
++.visible .entry differ(.param .u64 a, .param .u64 b, .param .u64 count,
++    .param .u32 pitch, .param .u32 width, .param .u32 height) {
++    .reg .b64 %p<7>;
++    .reg .b32 %r<14>;
++    .reg .pred %q<2>;
++    ld.param.u64 %p0, [a];
++    ld.param.u64 %p1, [b];
++    ld.param.u64 %p2, [count];
++    ld.param.u32 %r0, [pitch];
++    ld.param.u32 %r1, [width];
++    ld.param.u32 %r2, [height];
++    mov.u32 %r3, %ctaid.x;
++    mov.u32 %r4, %ntid.x;
++    mov.u32 %r5, %tid.x;
++    mad.lo.u32 %r6, %r3, %r4, %r5;
++    mul.lo.u32 %r7, %r1, %r2;
++    setp.ge.u32 %q0, %r6, %r7;
++    @%q0 bra END;
++    div.u32 %r8, %r6, %r1;
++    rem.u32 %r9, %r6, %r1;
++    mul.wide.u32 %p3, %r8, %r0;
++    mul.wide.u32 %p4, %r9, 4;
++    add.u64 %p3, %p3, %p4;
++    add.u64 %p5, %p0, %p3;
++    add.u64 %p6, %p1, %p3;
++    ld.global.u32 %r10, [%p5];
++    ld.global.u32 %r11, [%p6];
++    setp.eq.u32 %q1, %r10, %r11;
++    @%q1 bra END;
++    atom.global.add.u32 %r12, [%p2], 1;
++END:
++    ret;
++}
++)ptx";
++
++struct Candidate {
++    void* engine = nullptr;
++    cudaEvent_t last = nullptr;   // behind the last work that touches this engine
++    bool used = false;
++    uint32_t* differing = nullptr;                    // on the card, one word a check
++    volatile uint32_t* seen = nullptr;                // the same, copied to the host: ~0u until it has come
++    uint32_t checks = 0;                              // enqueued; the frame's thread writes it
++    std::atomic<uint32_t> enqueued{0}, failures{0};
++};
++enum { TUNE_CHECKS = 64, TUNE_SPANS = 64 };
++struct Tune {
++    struct Span { cudaEvent_t begin = nullptr, end = nullptr; std::atomic<int> state{0}; NrTuneTime time{}; };
++    Span spans[TUNE_SPANS];
++    uint32_t next = 0, read = 0;
++    CUmodule module = nullptr;
++    CUfunction differ = nullptr;
++    uint8_t *input = nullptr, *output = nullptr;      // the check's own copies, with the shared buffers' pitch
++    std::atomic<double> enqueued{0.0}, interval{0.0};
++    void* pools[2] = {};   // an adopted engine keeps one; the next candidate then takes the other
++    bool ready = false;
++};
++struct Quiet { Bridge* bridge; Tune* tune; const volatile long* stop; bool leave; HANDLE timer; };
++
++// nrpace's step: returns when the serving engine's stream is empty and nearly half of the interval is left before the next frame
++// (what follows may be a few ms of work on the card: the warm-up). A host that makes
++// no frames is quiet; one that never leaves a gap gets the call after `patience` ms (the caller has looked at the gaps before).
++int quiet_moment(void* context) {
++    auto& q = *static_cast<Quiet*>(context);
++    const double patience = 60.0, began = steady_ms();
++    for (;;) {
++        if (q.stop && *q.stop) return q.leave ? 0 : 1;
++        const double now = steady_ms(), since = now - q.tune->enqueued.load(), interval = q.tune->interval.load();
++        if (since > 250.0 || now - began > patience) return 0;
++        const double left = interval - since;
++        if (cudaStreamQuery(q.bridge->stream) == cudaSuccess && (left > std::max(3.0, 0.45 * interval) || left < -2.0)) return 0;
++        LARGE_INTEGER due;
++        due.QuadPart = -3000;   // 0.3 ms
++        if (q.timer && SetWaitableTimer(q.timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(q.timer, 5);
++        else Sleep(1);
++    }
++}
++struct Paced {
++    Quiet quiet;
++    NrLike like{};
++    Paced(Bridge& bridge, Tune& tune, const char* plan, const volatile long* stop, bool leave) : quiet{&bridge, &tune, stop, leave, nullptr} {
++        quiet.timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* high resolution */, TIMER_ALL_ACCESS);
++        like = {sizeof(NrLike), 0, plan, quiet_moment, &quiet, nullptr};
++    }
++    ~Paced() { if (quiet.timer) CloseHandle(quiet.timer); }
++};
++}
++
++// The frame's thread, on the serving engine's stream: the time span, and what comes ahead of the network.
++static void begin_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t& mode, uint64_t serial, const NrFrame& frame) {
++    const double now = steady_ms(), before = tune.enqueued.load();
++    if (before > 0.0 && now - before < 250.0) {
++        const double seen = tune.interval.load();
++        tune.interval = seen > 0.0 ? seen + 0.1 * (now - before - seen) : now - before;
++    }
++    tune.enqueued = now;
++    if (mode == NR_TUNE_ADOPT) {
++        if (nr_hand_over(bridge.engine, other->engine, NR_HAND_STATE | NR_HAND_STREAM | NR_HAND_ROLE)) {
++            ++other->failures;
++        } else {
++            std::swap(bridge.engine, other->engine);
++            cudaEventRecord(other->last, bridge.stream);   // everything the engine that served has been given lies ahead of this
++            other->used = true;
++        }
++        mode = NR_TUNE_PLAIN;
++    } else if (mode == NR_TUNE_CHECK) {
++        // The input is copied: behind the output fence the title's next picture may already come into the shared buffer.
++        if (other->checks >= TUNE_CHECKS || nr_hand_over(bridge.engine, other->engine, NR_HAND_STATE) ||
++            cudaMemcpyAsync(tune.input, bridge.input.data, size_t(bridge.input.pitch) * bridge.height, cudaMemcpyDeviceToDevice, bridge.stream)) {
++            ++other->failures;
++            mode = NR_TUNE_PLAIN;
++        } else if ((frame.flags & NR_MOTION) && frame.motion_xy == address(bridge.motion.data)) {
++            ++other->failures;      // vectors read from the shared buffer itself (RG32F) are not there any more behind the fence
++            mode = NR_TUNE_PLAIN;
++        }
++        if (other->last) cudaEventRecord(other->last, bridge.stream);
++        other->used = true;
++    }
++    auto& span = tune.spans[tune.next % TUNE_SPANS];
++    if (span.state.load(std::memory_order_acquire) != 2) {   // 1: taken for a frame that was refused
++        span.time = {serial, mode, 0.0f, now};
++        span.state.store(1, std::memory_order_relaxed);
++    }
++}
++
++static int timed(Bridge& bridge, Tune& tune, void* engine, const NrFrame& frame) {
++    auto& span = tune.spans[tune.next % TUNE_SPANS];
++    const bool taken = span.state.load(std::memory_order_relaxed) == 1 && cudaEventRecord(span.begin, bridge.stream) == cudaSuccess;
++    const int refused = nr_enqueue(engine, &frame);
++    if (taken && !refused && cudaEventRecord(span.end, bridge.stream) == cudaSuccess) {
++        span.state.store(2, std::memory_order_release);
++        ++tune.next;
++    }
++    return refused;
++}
++
++static int run_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t mode, NrFrame& frame) {
++    if (mode == NR_TUNE_RUN) {
++        if (!nr_hand_over(bridge.engine, other->engine, NR_HAND_STATE | NR_HAND_STREAM)) {
++            const int refused = timed(bridge, tune, other->engine, frame);
++            // Refused: nothing of the frame was launched; the serving engine still has its own history and seed.
++            const int lost = nr_hand_over(other->engine, bridge.engine, refused ? NR_HAND_STREAM : NR_HAND_STATE | NR_HAND_STREAM);
++            cudaEventRecord(other->last, bridge.stream);
++            other->used = true;
++            if (lost) return 1;
++            if (!refused) return 0;
++        }
++        ++other->failures;
++        auto& span = tune.spans[tune.next % TUNE_SPANS];
++        if (span.state.load(std::memory_order_relaxed) == 1) span.time.mode = NR_TUNE_PLAIN;
++    }
++    return timed(bridge, tune, bridge.engine, frame);
++}
++
++// Behind the output fence: a check's second run of the frame, and the comparison. The next frame waits for it on the stream.
++static void end_tuned(Bridge& bridge, Tune& tune, Candidate* other, uint32_t mode, NrFrame frame) {
++    if (mode != NR_TUNE_CHECK) return;
++    uint32_t* const count = other->differing + other->checks;
++    bool ok = cudaMemsetAsync(count, 0, 4, bridge.stream) == cudaSuccess && !nr_hand_over(bridge.engine, other->engine, NR_HAND_STREAM);
++    if (ok) {
++        frame.input_rgba8 = address(tune.input);
++        frame.output_rgba8 = address(tune.output);
++        ok = !nr_enqueue(other->engine, &frame);
++        nr_hand_over(other->engine, bridge.engine, NR_HAND_STREAM);
++    }
++    auto differ = [&](uint64_t a, uint64_t b, uint32_t pitch, uint32_t words) {
++        uint64_t sum = address(count);
++        uint32_t rows = bridge.height;
++        void* args[] = {&a, &b, &sum, &pitch, &words, &rows};
++        return cuLaunchKernel(tune.differ, (words * rows + 255) / 256, 1, 1, 256, 1, 1, 0, bridge.stream, args, nullptr) == CUDA_SUCCESS;
++    };
++    uint64_t mine = 0, its = 0;
++    const uint32_t seed = nr_history(bridge.engine, &mine);
++    ok = ok && nr_history(other->engine, &its) == seed && differ(address(bridge.output.data), address(tune.output), bridge.output.pitch, bridge.width) &&
++         differ(mine, its, bridge.width * 8, bridge.width * 2) &&
++         cudaMemcpyAsync(const_cast<uint32_t*>(other->seen) + other->checks, count, 4, cudaMemcpyDeviceToHost, bridge.stream) == cudaSuccess;
++    cudaEventRecord(other->last, bridge.stream);
++    if (ok) other->enqueued.store(++other->checks, std::memory_order_release);
++    else ++other->failures;
++}
++
++static void release_tune(Bridge& bridge) {
++    auto* tune = bridge.tune;
++    bridge.tune = nullptr;
++    if (!tune) return;
++    for (auto& span : tune->spans) {
++        if (span.begin) cudaEventDestroy(span.begin);
++        if (span.end) cudaEventDestroy(span.end);
++    }
++    for (void* pool : tune->pools) nr_pool_destroy(pool, nullptr);
++    if (tune->module) cuModuleUnload(tune->module);
++    if (tune->input) cudaFree(tune->input);
++    if (tune->output) cudaFree(tune->output);
++    delete tune;
++}
++
++int nr_d3d12_create_plan(const wchar_t* weights, void* device, uint32_t width, uint32_t height, uint32_t guide_width,
++                         uint32_t guide_height, const char* plan, void** bridge) {
++    return create_bridge(weights, device, width, height, guide_width, guide_height, plan, bridge);
++}
++
++int nr_d3d12_tune_card(void* opaque, NrTuneCard* card) {
++    return attempt([&] {
++        if (!opaque || !card || card->size != sizeof(NrTuneCard)) throw std::runtime_error("tune: missing arguments");
++        auto& bridge = *static_cast<Bridge*>(opaque);
++        check(cudaSetDevice(bridge.ordinal), "Select CUDA device");
++        cudaDeviceProp properties{};
++        check(cudaGetDeviceProperties(&properties, bridge.ordinal), "Query CUDA device");
++        card->sms = uint32_t(properties.multiProcessorCount);
++        card->compute = uint32_t(properties.major * 10 + properties.minor);
++        size_t free_bytes = 0, total_bytes = 0;
++        check(cudaMemGetInfo(&free_bytes, &total_bytes), "Query card memory");
++        card->free_bytes = free_bytes;
++        card->total_bytes = total_bytes;
++        std::snprintf(card->name, sizeof card->name, "%s", properties.name);
++        std::snprintf(card->driver, sizeof card->driver, "%s", nr_driver_version());
++        std::snprintf(card->build, sizeof card->build, "%s", nr_plan_build());
++        std::snprintf(card->path, sizeof card->path, "%s", nr_path(bridge.engine));
++    });
++}
++
++const char* nr_d3d12_tune_plan(void* bridge) { return bridge ? nr_plan_used(static_cast<Bridge*>(bridge)->engine) : ""; }
++
++int nr_d3d12_tune_start(void* opaque) {
++    return attempt([&] {
++        if (!opaque) throw std::runtime_error("tune: missing session");
++        auto& bridge = *static_cast<Bridge*>(opaque);
++        if (bridge.tune) return;
++        check(cudaSetDevice(bridge.ordinal), "Select CUDA device");
++        std::unique_ptr<Tune> tune(new Tune);
++        try {
++            for (auto& span : tune->spans) {
++                check(cudaEventCreate(&span.begin), "Create CUDA event");
++                check(cudaEventCreate(&span.end), "Create CUDA event");
++            }
++            check_driver(cuModuleLoadData(&tune->module, differ_ptx), "Load the comparison");
++            check_driver(cuModuleGetFunction(&tune->differ, tune->module, "differ"), "Find the comparison");
++            check(cudaMalloc(reinterpret_cast<void**>(&tune->input), size_t(bridge.input.pitch) * bridge.height), "Allocate the check's input");
++            check(cudaMalloc(reinterpret_cast<void**>(&tune->output), size_t(bridge.output.pitch) * bridge.height), "Allocate the check's output");
++            tune->ready = true;
++        } catch (...) {
++            bridge.tune = tune.release();
++            release_tune(bridge);
++            throw;
++        }
++        bridge.tune = tune.release();
++    });
++}
++
++void nr_d3d12_tune_stop(void* opaque, const volatile long* stop) {
++    if (!opaque || !static_cast<Bridge*>(opaque)->tune) return;
++    auto& bridge = *static_cast<Bridge*>(opaque);
++    cudaSetDevice(bridge.ordinal);
++    Paced paced(bridge, *bridge.tune, "", stop, true);
++    for (void*& pool : bridge.tune->pools) {
++        nr_pool_destroy(pool, &paced.like);
++        pool = nullptr;
++    }
++}
++
++int nr_d3d12_tune_make(void* opaque, const wchar_t* weights, const char* plan, const volatile long* stop, void** result) {
++    if (result) *result = nullptr;
++    return attempt([&] {
++        if (!opaque || !weights || !result) throw std::runtime_error("tune: missing arguments");
++        auto& bridge = *static_cast<Bridge*>(opaque);
++        if (!bridge.tune) throw std::runtime_error("tune: not started");
++        check(cudaSetDevice(bridge.ordinal), "Select CUDA device");
++        std::unique_ptr<Candidate> made(new Candidate);
++        Paced paced(bridge, *bridge.tune, plan ? plan : "", stop, false);
++        for (void*& pool : bridge.tune->pools) {
++            if (!pool) pool = nr_pool_create();
++            if (pool && nr_pool_idle(pool)) { paced.like.pool = pool; break; }
++        }
++        if (!paced.like.pool) throw std::runtime_error("tune: no memory pool is free");
++        try {
++            if (nr_create_like(bridge.engine, weights, &paced.like, &made->engine)) throw std::runtime_error(nr_error());
++            check(cudaEventCreateWithFlags(&made->last, cudaEventBlockingSync | cudaEventDisableTiming), "Create CUDA event");
++            check(cudaMalloc(reinterpret_cast<void**>(&made->differing), TUNE_CHECKS * 4), "Allocate the check's counters");
++            void* host = nullptr;
++            check(cudaHostAlloc(&host, TUNE_CHECKS * 4, cudaHostAllocDefault), "Allocate the check's answers");
++            std::memset(host, 0xff, TUNE_CHECKS * 4);
++            made->seen = static_cast<volatile uint32_t*>(host);
++        } catch (...) {
++            nr_d3d12_tune_drop(opaque, made.release(), stop);
++            throw;
++        }
++        *result = made.release();
++    });
++}
++
++void nr_d3d12_tune_drop(void* opaque, void* handle, const volatile long* stop) {
++    if (!opaque || !handle) return;
++    auto& bridge = *static_cast<Bridge*>(opaque);
++    auto* gone = static_cast<Candidate*>(handle);
++    cudaSetDevice(bridge.ordinal);
++    Paced paced(bridge, *bridge.tune, "", stop, true);
++    if (gone->last) {
++        // Polled, not waited for: the wait would be inside the driver.
++        for (const double began = steady_ms(); gone->used && cudaEventQuery(gone->last) == cudaErrorNotReady && steady_ms() - began < 12000.0;) Sleep(1);
++        cudaEventDestroy(gone->last);
++    }
++    if (gone->engine) nr_destroy_paced(gone->engine, &paced.like);
++    if (gone->differing) { quiet_moment(&paced.quiet); cudaFree(gone->differing); }
++    if (gone->seen) { quiet_moment(&paced.quiet); cudaFreeHost(const_cast<uint32_t*>(gone->seen)); }
++    delete gone;
++}
++
++int nr_d3d12_tune_enqueue(void* opaque, uint64_t serial, uint32_t reset, float motion_scale_x, float motion_scale_y,
++                          void* candidate, uint32_t mode) {
++    return attempt([&] {
++        if (!opaque) throw std::runtime_error("Missing native NR session");
++        auto& bridge = *static_cast<Bridge*>(opaque);
++        auto* other = static_cast<Candidate*>(candidate);
++        if (!bridge.tune || !bridge.tune->ready || !other) mode = NR_TUNE_PLAIN;
++        enqueue_frame(bridge, serial, reset, motion_scale_x, motion_scale_y, bridge.tune, other, mode);
++    });
++}
++
++int nr_d3d12_tune_times(void* opaque, NrTuneTime* times, uint32_t capacity, uint32_t* count) {
++    if (count) *count = 0;
++    return attempt([&] {
++        if (!opaque || !times || !count) throw std::runtime_error("tune: missing arguments");
++        auto& bridge = *static_cast<Bridge*>(opaque);
++        if (!bridge.tune) return;
++        auto& tune = *bridge.tune;
++        check(cudaSetDevice(bridge.ordinal), "Select CUDA device");
++        while (*count < capacity) {
++            auto& span = tune.spans[tune.read % TUNE_SPANS];
++            if (span.state.load(std::memory_order_acquire) != 2 || cudaEventQuery(span.end) != cudaSuccess) break;
++            if (cudaEventElapsedTime(&span.time.ms, span.begin, span.end) == cudaSuccess) times[(*count)++] = span.time;
++            span.state.store(0, std::memory_order_release);
++            ++tune.read;
++        }
++    });
++}
++
++int nr_d3d12_tune_checked(void* opaque, void* candidate, uint32_t* checks, uint32_t* different, uint32_t* failures) {
++    return attempt([&] {
++        if (!opaque || !candidate || !checks || !different || !failures) throw std::runtime_error("tune: missing arguments");
++        auto& other = *static_cast<Candidate*>(candidate);
++        *checks = *different = 0;
++        *failures = other.failures.load();
++        for (uint32_t i = 0, n = other.enqueued.load(std::memory_order_acquire); i < n && other.seen[i] != ~0u; ++i) {
++            ++*checks;
++            *different += other.seen[i];
++        }
++    });
++}
 diff --git a/native/vodka_bridge.h b/native/vodka_bridge.h
-index 018d36d..8bd9029 100644
+index 018d36d..8d0ac92 100644
 --- a/native/vodka_bridge.h
 +++ b/native/vodka_bridge.h
-@@ -1,29 +1,73 @@
+@@ -1,29 +1,101 @@
 -#pragma once
 -
 -#include <stdint.h>
@@ -7193,6 +7981,34 @@ index 018d36d..8bd9029 100644
 +// on. It can change behind a frame that failed: call it on the thread that enqueues. Valid until that thread's next
 +// call of it. An empty text for a null bridge.
 +NR_API const char* nr_d3d12_path(void* bridge);
++
++// ---- r5/selftune: what a search of the plan while frames run needs (ngx/src/selftune.cpp, NR_SELFTUNE). A host does not call
++// ---- these. Not called: the adapter does what it did before, call by call.
++// "Any thread": from one other thread than the one that enqueues, beside it.
++NR_API int nr_d3d12_create_plan(const wchar_t* weights, void* device, uint32_t width, uint32_t height, uint32_t guide_width,
++                                uint32_t guide_height, const char* plan, void** bridge);   // plan: nr_create_ex's text; null: nr_d3d12_create
++typedef struct NrTuneCard { uint32_t size, sms, compute, reserved; uint64_t free_bytes, total_bytes; char name[128], driver[32], build[32], path[96]; } NrTuneCard;
++NR_API int nr_d3d12_tune_card(void* bridge, NrTuneCard* card);                  // any thread
++NR_API const char* nr_d3d12_tune_plan(void* bridge);                            // nr_plan_used of the engine that serves
++NR_API int nr_d3d12_tune_start(void* bridge);                                   // any thread, once: events, the check's buffers
++// Any thread. A second engine with this plan, made in the quiet moments between the frames; *stop not 0: given up.
++NR_API int nr_d3d12_tune_make(void* bridge, const wchar_t* weights, const char* plan, const volatile long* stop, void** candidate);
++NR_API void nr_d3d12_tune_drop(void* bridge, void* candidate, const volatile long* stop);   // any thread; *stop not 0: without waiting for quiet
++// Any thread, with no candidate left: the memory the candidates were made in goes back (what the serving engine lives in stays).
++NR_API void nr_d3d12_tune_stop(void* bridge, const volatile long* stop);
++// nr_d3d12_enqueue for one frame of the search. NR_TUNE_PLAIN: the serving engine, timed. NR_TUNE_RUN: the candidate makes this
++// frame in its place, with its history and seed, and gives them back. NR_TUNE_CHECK: the serving engine makes the frame; behind the
++// output fence the candidate makes the same frame again and both outputs and histories are compared. NR_TUNE_ADOPT: from this
++// frame on the candidate serves, and the handle holds the engine that served (to be dropped).
++// A candidate that fails is marked (nr_d3d12_tune_checked) and the serving engine makes the frame.
++enum { NR_TUNE_PLAIN = 0, NR_TUNE_RUN = 1, NR_TUNE_CHECK = 2, NR_TUNE_ADOPT = 3 };
++NR_API int nr_d3d12_tune_enqueue(void* bridge, uint64_t serial, uint32_t reset, float motion_scale_x, float motion_scale_y,
++                                 void* candidate, uint32_t mode);
++// Any thread: the frames' times on the card (the engine's work alone), oldest first, each once.
++typedef struct NrTuneTime { uint64_t serial; uint32_t mode; float ms; double enqueued; } NrTuneTime;   // enqueued: ms, a steady clock
++NR_API int nr_d3d12_tune_times(void* bridge, NrTuneTime* times, uint32_t capacity, uint32_t* count);
++// Any thread: how many checks have come back, how many 32-bit words of output or history differed in them, how often it failed.
++NR_API int nr_d3d12_tune_checked(void* bridge, void* candidate, uint32_t* checks, uint32_t* different, uint32_t* failures);
 +#ifdef __cplusplus
 +}
 +#endif

@@ -46,6 +46,8 @@ Options (the experiments of INTEGRATION I12):
   --intensity F              output intensity, 0 to 2 (MODEL M4): engine paths set NR_INTENSITY and NrFrame.intensity,
                              the torch path runs with rgb_divisor = 2 / F. Default: flag not set (1.0)
 
+  --narrow F.narrow          torch path: the narrow network of that file in FP16 (narrow_ref.py); engine paths: give NR_NARROW
+
 Per frame the report gives, in 8-bit codes unless said: lift = mean(out - in) over RGB; mse = mean squared difference
 in units of 1.0; lift per bin of input luma (0-32, 32-64, 64-128, 128-255); grain = mean |Y(x,y) - Y(x+1,y) - Y(x,y+1) + Y(x+1,y+1)| of luma (2x2 mixed difference: zero on any
 gradient, large on per-pixel speckle), whole picture and region; flick = mean |out(t) - out(t-1)| (on a static
@@ -275,6 +277,9 @@ def run_torch(args, plan, name):
     import compare
     device = "cuda"
     model = compare.reference_model(args.checkpoint, ROOT / "tools/reference/model_compact_te.py", device)
+    if args.narrow:
+        import narrow_ref
+        model = narrow_ref.narrow(model, args.narrow)
     if args.intensity is not None:
         model.rgb_divisor = 2.0 / args.intensity if args.intensity > 0 else float("inf")
     w, h, n = plan.width, plan.height, len(plan)
@@ -504,6 +509,7 @@ def main():
     parser.add_argument("--seed", choices=("counter", "given"), default="counter")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--intensity", type=float)
+    parser.add_argument("--narrow", type=Path, help="torch path: the narrow network of this .narrow file, FP16 (narrow_ref.py); name the file for the engine paths with NR_NARROW")
     parser.add_argument("--report-only", action="store_true", help="recompute the report from kept stacks")
     parser.add_argument("--dll", type=Path, default=ROOT / "native/out/compact_nr.dll")
     parser.add_argument("--weights", type=Path, default=ROOT / "native/out/model_dwconv.fp16")
@@ -529,7 +535,7 @@ def main():
                 env.update(switches)
                 env.update(dict(item.split("=", 1) for item in args.engine_env.split(",") if item))
             start = time.time()
-            with GpuLock():
+            with GpuLock("check", need=5000 if name == "torch" else 2600):
                 subprocess.run([sys.executable, __file__, *sys.argv[1:], "--worker", name], check=True, env=env)
             print(f"[{name}] {len(plan)} frames in {time.time() - start:.1f} s", file=sys.stderr, flush=True)
     report(args, plan, names)

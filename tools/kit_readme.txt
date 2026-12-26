@@ -1,11 +1,12 @@
-compact-nr on an RTX 20 card, second kit: two commands, two files back
-=======================================================================
+compact-nr on an RTX 20 card, third kit: two commands, two files back
+======================================================================
 
-What this is: the FP16 path of the compact-nr engine (m16n8k8) after the merge work of 24 and 25 December. Against the DLL of the
-first kit it has a smaller feature field, the compose inside the last block, and the frame's kernels cut into bands of
-rows so that the card's idle processors are filled. None of this has run on an RTX 20 yet: every one of these steps
-was measured on a newer card only, and this kit times each of them on yours, one by one. It also holds every kernel of nr-dropin's own FP16 path, so that the two builds can be compared on
-your card stage by stage inside one engine, and a tuner.
+What this is: the FP16 path of the compact-nr engine (m16n8k8), as of 26 December. Against the DLL of the first kit, the
+only one that has run on an RTX 20, it has a smaller feature field, the compose inside the last block, and the frame's
+kernels cut into bands of rows so that the card's idle units are filled. It also holds every kernel of nr-dropin's own FP16
+path, so that the two builds can be compared on your card part by part inside one engine; its kernels for the levels of 512
+and 256 channels now run in the bands too, which is the setting we expect most of ("ptx12"). None of this has run on an RTX
+20 yet: everything was measured on a newer card, and this kit times each step on yours. And a tuner.
 Nothing is installed, nothing is sent anywhere, no game is needed.
 
 You need
@@ -21,9 +22,9 @@ Steps
   3. Close what uses the graphics card, plug a laptop in, then:
          python card.py
      About a quarter of an hour (an estimate). The first run waits a minute while the driver compiles the kernels, and
-     so do the first runs named ptx: their kernels are compiled on your machine the first time.
-     If time is short: python card.py --runs default,small,flow0,ptx255,p255flow0,cut2,att11,tiles8,nodes
-     It writes card_result.txt.
+     so do the first runs named ptx or p12: their kernels are compiled on your machine the first time.
+     The runs come in the order of what we need most, and card_result.txt is written again after each: stop it when you
+     like (Ctrl+C) and send what is there. The first eight runs answer the largest questions.
   4. Then the tuner:
          python tune_card.py
      About five minutes (measured on another card: 3.5 minutes). It can be stopped with Ctrl+C and started again.
@@ -43,8 +44,8 @@ with your autotuned plan. Then both engines are from the same day and the same t
 What card.py runs at 1920x1080, a fresh process per setting (the lines marked "always" and "fp16"; the lines marked
 "ask" only when named with --runs; `python card.py --list` prints this table):
 @CARD_RUNS@
-  flow*, rows*, edge*, cut*, att*, tiles*, order and mid15 give the default's picture bit for bit. mid7, onepass0 and the
-  runs with ptx or p60, p255 in their name are other roundings of the same network (within one 8-bit code of the
+  flow*, rows*, edge*, cut*, att*, tiles*, wide*, two6, order and mid15 give the default's picture bit for bit. mid7, onepass0 and
+  the runs with ptx or p12, p60, p255 in their name are other roundings of the same network (within one 8-bit code of the
   default's picture; the first kit's text said mid7 and onepass0 gave the same picture: they do not). The ptx runs put
   nr-dropin's own kernels inside this engine; they have never run on an RTX 20: a failure there is a result too. small
   and half change the picture.

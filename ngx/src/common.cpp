@@ -171,6 +171,15 @@ const EngineApi* engine_api() {
                 return nr_d3d12_set_params(bridge, reinterpret_cast<const NrParams*>(params));
             };
             api.engine_path = nr_d3d12_path;
+            api.create_plan = nr_d3d12_create_plan;
+            api.tune_card = [](void* bridge, void* card) { return nr_d3d12_tune_card(bridge, static_cast<NrTuneCard*>(card)); };
+            api.tune_start = nr_d3d12_tune_start;
+            api.tune_make = nr_d3d12_tune_make;
+            api.tune_drop = nr_d3d12_tune_drop;
+            api.tune_stop = nr_d3d12_tune_stop;
+            api.tune_enqueue = nr_d3d12_tune_enqueue;
+            api.tune_times = [](void* bridge, void* times, uint32_t capacity, uint32_t* count) { return nr_d3d12_tune_times(bridge, static_cast<NrTuneTime*>(times), capacity, count); };
+            api.tune_checked = nr_d3d12_tune_checked;
         }
 #endif
         if (!api.built_in) {
@@ -193,6 +202,17 @@ const EngineApi* engine_api() {
             api.set_intensity = (void (*)(void*, float))find("nr_d3d12_set_intensity");
             api.set_params = (int (*)(void*, const ModelParams*))find("nr_d3d12_set_params");
             api.engine_path = (const char* (*)(void*))find("nr_d3d12_path");
+            api.create_plan = (decltype(api.create_plan))find("nr_d3d12_create_plan");
+            api.tune_card = (decltype(api.tune_card))find("nr_d3d12_tune_card");
+            api.tune_start = (decltype(api.tune_start))find("nr_d3d12_tune_start");
+            api.tune_make = (decltype(api.tune_make))find("nr_d3d12_tune_make");
+            api.tune_drop = (decltype(api.tune_drop))find("nr_d3d12_tune_drop");
+            api.tune_stop = (decltype(api.tune_stop))find("nr_d3d12_tune_stop");
+            api.tune_enqueue = (decltype(api.tune_enqueue))find("nr_d3d12_tune_enqueue");
+            api.tune_times = (decltype(api.tune_times))find("nr_d3d12_tune_times");
+            api.tune_checked = (decltype(api.tune_checked))find("nr_d3d12_tune_checked");
+            if (!api.create_plan || !api.tune_card || !api.tune_start || !api.tune_drop || !api.tune_stop || !api.tune_enqueue ||
+                !api.tune_times || !api.tune_checked) api.tune_make = nullptr;
         }
         if (!api.abi || !api.error || !api.create || !api.destroy || !api.input_fence || !api.output_fence ||
             !api.record_input || !api.enqueue || !api.record_output) {

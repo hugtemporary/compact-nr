@@ -247,8 +247,8 @@ __device__ __forceinline__ void global16_finish(unsigned (&d)[4][2], int group, 
 template<int MT, int P> constexpr int global16_kept = P == 2 ? (MT + 1) / 2 : MT;
 template<int MT, int P, int NB = 1> constexpr int global16_bytes = P > 1 ? P * NB * global16_kept<MT, P> * 1024 : 0;
 
-template<int MT, int P, int MODE, int NB = 1, bool JOBS = false, bool TEAMS = false>
-__global__ void global_dense_h(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) {
+template<int MT, int P, int MODE, int NB, bool JOBS, bool TEAMS>
+__device__ __forceinline__ void global_dense_h_body(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) {
     extern __shared__ alignas(16) unsigned global16_shared[];   // P > 1: [member][warp][column block][row tile][8][lane]
     const int member = TEAMS ? threadIdx.x / (32 * P) : 0;
     unsigned* const global16_sums = TEAMS ? global16_shared + member * (global16_bytes<MT, P, NB> / 4) : global16_shared;
@@ -379,6 +379,11 @@ __global__ void global_dense_h(const Half* a, int tiles, int K, int N, const Hal
     if constexpr (TEAMS && P > 1) __syncthreads();   // the next job's partial sums go where this one's were read
     }
 }
+// r5/tune-var: the kernel, and the instantiations with a register limit of their own in the sm_120 image (regs.cuh).
+template<int MT, int P, int MODE, int NB = 1, bool JOBS = false, bool TEAMS = false>
+__global__ void global_dense_h(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<MT, P, MODE, NB, JOBS, TEAMS>(a, tiles, K, N, w, p, jobs); }
+template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 0, 1, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 0, 1, false, false>(a, tiles, K, N, w, p, jobs); }
+template<> __global__ NR_REGS(104) void global_dense_h<5, 1, 2, 1, false, false>(const Half* a, int tiles, int K, int N, const Half* w, Global16 p, const GlobalJob* jobs) { global_dense_h_body<5, 1, 2, 1, false, false>(a, tiles, K, N, w, p, jobs); }
 
 // Global attention of one head, FP16 operands in the layouts above; each warp owns MT query tiles.
 // A step is 16 keys (one row tile of K and V): four mma16 give the scores of 16 queries against them, the weight

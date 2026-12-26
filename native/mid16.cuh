@@ -6,7 +6,7 @@
 //
 //   window_pair16   [2x2 pooling of the finer level + down linear | decoder merge]  ->  window block (feed-forward,
 //                   QKV, attention, projection)  ->  feed-forward + value projection of the DWConv block behind it
-//                   ->  scatter of the state and of the value field.  One CTA per window.
+//                   ->  scatter of the state and of the value field.  One CTA per window, or per two (128 and 256 channels).
 //   dw16            depthwise 3x3 of the value field + output projection + residual [+ the up linear of the finer
 //                   level on the block's output].  One CTA per U units of 16 * R consecutive pixels.
 //
@@ -163,9 +163,10 @@ struct Pair16Tail { Pair16W ffn; const Half* value; Half* out; };   // out: valu
 // grouped -> SiLU -> mid at 512), whose 128 or 256 wide middle stays in registers as A fragments.
 // E, SE: the operand tile of the expand and its k steps per row tile. X itself (SE = C / 16), or, in a block whose
 // input is a down linear, the pooled operand of that linear with w.expand = expand * down (SE = C / 32).
-template<int C, int WARPS, int R, int RF, int SE>
+// N: row tiles of the CTA, four a window.
+template<int C, int WARPS, int R, int RF, int SE, int N>
 __device__ __forceinline__ void pair_ffn16(uint4* X, uint4* T, const Pair16W& w, const uint4* E) {
-    constexpr int S = C / 16, U = C / 32, NG = 4 / R, NF = 4 / RF;
+    constexpr int S = C / 16, U = C / 32, NG = N / R, NF = N / RF;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, j = lane % 4;
     if constexpr (C == 512) {
         #pragma unroll 1
@@ -269,27 +270,32 @@ template<int C, int LOC> constexpr int pair16_scratch = (LOC == 0 ? 0 : LOC == 1
 // the 2x2 average of the finer level (the window must be unshifted: encoder blocks are); 3 it is the decoder merge
 // skip * gain + bilinear 2x upsample of head.input; 5 as 1, and the block's expand reads the pooled operand too, through
 // head.expand = expand * down: half the k steps of the block's largest layer. TAIL: the DWConv block's feed-forward and value projection.
-template<int C, int WARPS, int R, int RQ, int RF, int HC, int IN, int LOC, bool TAIL>
-__global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16Attn attn, Pair16Head head,
-                              Pair16Tail tail, uint4* scratch) {
-    constexpr int S = C / 16, U = C / 32, HEADS = C / 32, NG = 4 / R, NQ = 4 / RQ, TILE = 4 * S * 32, CH = C / 8;
+// NW windows per CTA (r5/hmid), neighbours in the launch: the row tiles of both are jobs side by side on one weight unit, so a
+// weight leaves the L2 for eight row tiles, not for four. The products, their operands and their order are those of one window a
+// CTA: the same bytes. `windows`: of the launch; a last CTA with fewer runs on zeros and writes nothing for the others.
+template<int C, int WARPS, int R, int RQ, int RF, int HC, int IN, int LOC, bool TAIL, int NW>
+__device__ __forceinline__ void pair16_block(Half* state, const Windows& geometry, const Pair16W& ffn, const Pair16Attn& attn, const Pair16Head& head,
+                                             const Pair16Tail& tail, uint4* scratch, int windows, uint4* local) {
+    constexpr int S = C / 16, U = C / 32, HEADS = C / 32, N = 4 * NW, NG = N / R, NQ = N / RQ, TILE = N * S * 32, CH = C / 8;
     static_assert(IN != 5 || HC * 128 >= C, "the pooled operand is kept in the key and value tiles");
-    extern __shared__ __align__(16) uint4 pair16_shared[];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, j = lane % 4;
-    const int window = blockIdx.x;
-    uint4* local = pair16_shared;
+    const int window = blockIdx.x * NW;   // the first
     uint4 *X, *T;
-    if constexpr (LOC == 2) { X = scratch + static_cast<size_t>(window) * (2 * TILE); T = X + TILE; }
-    else if constexpr (LOC == 1) { X = local; local += TILE; T = scratch + static_cast<size_t>(window) * TILE; }
+    if constexpr (LOC == 2) { X = scratch + static_cast<size_t>(blockIdx.x) * (2 * TILE); T = X + TILE; }
+    else if constexpr (LOC == 1) { X = local; local += TILE; T = scratch + static_cast<size_t>(blockIdx.x) * TILE; }
     else { X = local; T = local + TILE; local += 2 * TILE; }
-    uint4* const keys = local;                // [HC][8 key tiles][32]
-    uint4* const values = keys + HC * 256;    // [HC][4 column tiles][2 step pairs][32]
+    uint4* const keys = local;                // [NW][HC][8 key tiles][32]
+    uint4* const values = keys + NW * HC * 256;    // [NW][HC][4 column tiles][2 step pairs][32]
     const char* const origin = reinterpret_cast<const char*>(state);
+    auto pixel_of = [&](int token) {   // of the CTA's tokens, 64 a window; -1 outside the field
+        if constexpr (NW == 1) return window_pixel(geometry, window, token);
+        else return window + token / 64 < windows ? window_pixel(geometry, window + token / 64, token % 64) : -1;
+    };
 
     if constexpr (IN == 0) {
-        for (int i = threadIdx.x; i < 64 * CH; i += 32 * WARPS) {
+        for (int i = threadIdx.x; i < 64 * NW * CH; i += 32 * WARPS) {
             const int token = i / CH, chunk = i % CH;
-            const int pixel = window_pixel(geometry, window, token);
+            const int pixel = pixel_of(token);
             uint4 v = make_uint4(0, 0, 0, 0);
             if (pixel >= 0) v = ldq(origin + static_cast<size_t>(pixel) * (2 * C) + 16 * chunk);
             fm_put(X, S, token, chunk, v);
@@ -299,9 +305,9 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
         // The arithmetic of up_merge_quad<false> (resample.cuh), per output pixel.
         const int sw = geometry.width / 2, sh = geometry.height / 2;
         const __half2 near = __float2half2_rn(0.25f), far = __float2half2_rn(0.75f);
-        for (int i = threadIdx.x; i < 64 * CH; i += 32 * WARPS) {
+        for (int i = threadIdx.x; i < 64 * NW * CH; i += 32 * WARPS) {
             const int token = i / CH, chunk = i % CH;
-            const int pixel = window_pixel(geometry, window, token);
+            const int pixel = pixel_of(token);
             uint4 v = make_uint4(0, 0, 0, 0);
             if (pixel >= 0) {
                 const int x = pixel % geometry.width, y = pixel / geometry.width;
@@ -336,9 +342,9 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
         uint4* const pooled = IN == 5 ? keys : T;
         const size_t below = static_cast<size_t>(2 * geometry.width) * (2 * K);   // bytes per finer row
         const __half2 quarter = __float2half2_rn(0.25f);
-        for (int i = threadIdx.x; i < 64 * KCH; i += 32 * WARPS) {
+        for (int i = threadIdx.x; i < 64 * NW * KCH; i += 32 * WARPS) {
             const int token = i / KCH, chunk = i % KCH;
-            const int pixel = window_pixel(geometry, window, token);
+            const int pixel = pixel_of(token);
             uint4 v = make_uint4(0, 0, 0, 0);
             if (pixel >= 0 && head.pooled) {
                 v = ldq(static_cast<const char*>(head.input) + static_cast<size_t>(pixel) * (2 * K) + 16 * chunk);
@@ -367,9 +373,9 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
     if constexpr (IN == 5) {
         Pair16W first = ffn;
         first.expand = head.expand;
-        pair_ffn16<C, WARPS, R, RF, C / 32>(X, T, first, keys);
+        pair_ffn16<C, WARPS, R, RF, C / 32, N>(X, T, first, keys);
     } else {
-        pair_ffn16<C, WARPS, R, RF, C / 16>(X, T, ffn, X);
+        pair_ffn16<C, WARPS, R, RF, C / 16, N>(X, T, ffn, X);
     }
     if (head.stop == 2) return;
 
@@ -383,17 +389,17 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
             unit16<RQ, S>(d, [&](int m, int s) { return X[((r0 + m) * S + s) * 32 + lane]; }, attn.qkv, hd * 3 + kind);
             #pragma unroll
             for (int m = 0; m < RQ; ++m) {
-                const int M = r0 + m;
+                const int row16 = r0 + m, M = row16 % 4, slot = (row16 / 4 * HC + local_head) * 256;
                 if (kind == 0) {
                     normalise16(d[m], __half2float(attn.temperature[hd]));
-                    fm_store(T, S, M, hd, d[m]);
+                    fm_store(T, S, row16, hd, d[m]);
                 } else if (kind == 1) {
                     normalise16(d[m], 1.f);
-                    uint4* row = keys + local_head * 256 + (2 * M) * 32 + lane;
+                    uint4* row = keys + slot + (2 * M) * 32 + lane;
                     row[0] = make_uint4(d[m][0][0], d[m][1][0], d[m][2][0], d[m][3][0]);
                     row[32] = make_uint4(d[m][0][1], d[m][1][1], d[m][2][1], d[m][3][1]);
                 } else {
-                    Half* base = reinterpret_cast<Half*>(values + local_head * 256);
+                    Half* base = reinterpret_cast<Half*>(values + slot);
                     #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         #pragma unroll
@@ -410,11 +416,11 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
         __syncthreads();
         // One job per head and row tile: 16 queries against the window's 64 keys, then P.V over Q's place in T.
         #pragma unroll 1
-        for (int job = warp; job < 4 * HC; job += WARPS) {
-            const int local_head = job / 4, m = job % 4, hd = h0 + local_head;
+        for (int job = warp; job < N * HC; job += WARPS) {
+            const int local_head = job / N, m = job % N, hd = h0 + local_head, slot = (m / 4 * HC + local_head) * 256;
             const uint4 Q0 = T[(m * S + 2 * hd) * 32 + lane], Q1 = T[(m * S + 2 * hd + 1) * 32 + lane];
-            const uint4* bias = reinterpret_cast<const uint4*>(attn.bias) + ((hd * 4 + m) * 4) * 32 + lane;
-            const uint4* key = keys + local_head * 256 + lane;
+            const uint4* bias = reinterpret_cast<const uint4*>(attn.bias) + ((hd * 4 + m % 4) * 4) * 32 + lane;
+            const uint4* key = keys + slot + lane;
             const __half2 slope = __float2half2_rn(0.044921875f);
             unsigned W[8][2];
             __half2 sum0 = __float2half2_rn(0.f), sum1 = sum0;
@@ -449,7 +455,7 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
                                   bits(__hmul2(h2(W[2 * s + 1][0]), inverse0)), bits(__hmul2(h2(W[2 * s + 1][1]), inverse1)));
             }
             unsigned p[4][2];
-            const uint4* value = values + local_head * 256 + lane;
+            const uint4* value = values + slot + lane;
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const uint4 v0 = value[(2 * q) * 32], v1 = value[(2 * q + 1) * 32];
@@ -484,7 +490,7 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
 
     if (head.stop == 4) return;
     if constexpr (TAIL) {
-        pair_ffn16<C, WARPS, R, RF, C / 16>(X, T, tail.ffn, X);
+        pair_ffn16<C, WARPS, R, RF, C / 16, N>(X, T, tail.ffn, X);
         if (head.stop == 5) return;
         #pragma unroll 1
         for (int job = warp; job < U * NG; job += WARPS) {
@@ -497,9 +503,9 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
         __syncthreads();
     }
     if (head.stop == 6) return;
-    for (int i = threadIdx.x; i < 64 * CH; i += 32 * WARPS) {
+    for (int i = threadIdx.x; i < 64 * NW * CH; i += 32 * WARPS) {
         const int token = i / CH, chunk = i % CH;
-        const int pixel = window_pixel(geometry, window, token);
+        const int pixel = pixel_of(token);
         if (pixel >= 0) {
             *reinterpret_cast<uint4*>(reinterpret_cast<char*>(state) + static_cast<size_t>(pixel) * (2 * C) + 16 * chunk) = fm_get(X, S, token, chunk);
             if constexpr (TAIL) {
@@ -507,6 +513,27 @@ __global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16
             }
         }
     }
+}
+
+template<int C, int WARPS, int R, int RQ, int RF, int HC, int IN, int LOC, bool TAIL, int NW>
+__global__ void window_pair16(Half* state, Windows geometry, Pair16W ffn, Pair16Attn attn, Pair16Head head,
+                              Pair16Tail tail, uint4* scratch, int windows) {
+    extern __shared__ __align__(16) uint4 pair16_shared[];
+    pair16_block<C, WARPS, R, RQ, RF, HC, IN, LOC, TAIL, NW>(state, geometry, ffn, attn, head, tail, scratch, windows, pair16_shared);
+}
+// The same with two windows per CTA, held to the registers with which a Turing SM runs the warps it ran with one: 3 CTAs of 8 warps
+// at 128 channels, 2 at 256. Two kernels, because a bound that depends on a template argument crashes cicc 13.5 in an sm_75 compile.
+template<int C, int WARPS, int R, int RQ, int RF, int HC, int IN, int LOC, bool TAIL, int NW>
+__global__ __launch_bounds__(256, 3) void window_duo16a(Half* state, Windows geometry, Pair16W ffn, Pair16Attn attn, Pair16Head head,
+                              Pair16Tail tail, uint4* scratch, int windows) {
+    extern __shared__ __align__(16) uint4 pair16_shared[];
+    pair16_block<C, WARPS, R, RQ, RF, HC, IN, LOC, TAIL, NW>(state, geometry, ffn, attn, head, tail, scratch, windows, pair16_shared);
+}
+template<int C, int WARPS, int R, int RQ, int RF, int HC, int IN, int LOC, bool TAIL, int NW>
+__global__ __launch_bounds__(256, 2) void window_duo16b(Half* state, Windows geometry, Pair16W ffn, Pair16Attn attn, Pair16Head head,
+                              Pair16Tail tail, uint4* scratch, int windows) {
+    extern __shared__ __align__(16) uint4 pair16_shared[];
+    pair16_block<C, WARPS, R, RQ, RF, HC, IN, LOC, TAIL, NW>(state, geometry, ffn, attn, head, tail, scratch, windows, pair16_shared);
 }
 
 // ---- Row kernels (merge swarm 2, track f16): a window block in CTAs of one to four row tiles ----------------------
@@ -905,7 +932,7 @@ __global__ void dw16(Half* state, const Half* value, int width, int height, cons
     #pragma unroll 2
     for (int i = group * 32 + lane; i < CHUNKS; i += 32 * G) {
         const int token = i / CH, chunk = i % CH;
-        fm_put(x, S, token, chunk, token < valid ? ldq(origin + static_cast<size_t>(i) * 16) : make_uint4(0, 0, 0, 0));
+        fm_put(x, S, token, chunk, token < valid ? load16<C == 64>(origin + static_cast<size_t>(i) * 16) : make_uint4(0, 0, 0, 0));   // r5/tune-var
     }
     {
         const int channel = 4 * (P >= 32 ? (group % NB) * 32 + lane : lane % P), share = group / NB;
@@ -926,7 +953,7 @@ __global__ void dw16(Half* state, const Half* value, int width, int height, cons
             for (int dy = -1; dy <= 1; ++dy) {
                 uint2 codes = make_uint2(0, 0);
                 if (px + dx >= 0 && px + dx < width && py + dy >= 0 && py + dy < height) {
-                    codes = *reinterpret_cast<const uint2*>(v + (dy * width + dx) * C);
+                    codes = load8<C == 64>(v + (dy * width + dx) * C);   // r5/tune-var
                 }
                 col[dy + 1][0] = h2(codes.x);
                 col[dy + 1][1] = h2(codes.y);
@@ -985,7 +1012,7 @@ __global__ void dw16(Half* state, const Half* value, int width, int height, cons
     #pragma unroll 2
     for (int i = group * 32 + lane; i < CHUNKS; i += 32 * G) {
         const int token = i / CH, chunk = i % CH;
-        if (token < valid) *reinterpret_cast<uint4*>(origin + static_cast<size_t>(i) * 16) = fm_get(x, S, token, chunk);
+        if (token < valid) store16<C == 64>(origin + static_cast<size_t>(i) * 16, fm_get(x, S, token, chunk));   // r5/tune-var
     }
     if constexpr (UP) {
         if (valid > 0 && group < UN / 2) {
@@ -999,7 +1026,7 @@ __global__ void dw16(Half* state, const Half* value, int width, int height, cons
         #pragma unroll 2
         for (int i = group * 32 + lane; i < CHUNKS / 2; i += 32 * G) {
             const int token = i / (CH / 2), chunk = i % (CH / 2);
-            if (token < valid) *reinterpret_cast<uint4*>(target + static_cast<size_t>(i) * 16) = fm_get(conv, S / 2, token, chunk);
+            if (token < valid) store16<C == 64>(target + static_cast<size_t>(i) * 16, fm_get(conv, S / 2, token, chunk));   // r5/tune-var
         }
     }
 }
@@ -1037,7 +1064,12 @@ template<int CODE> struct Pair16ShapeOf {
     static constexpr int warps = CODE / 100000, rows = CODE / 10000 % 10, qrows = CODE / 1000 % 10, frows = CODE / 100 % 10,
                          heads = CODE / 10 % 10, loc = CODE % 10;
 };
-template<int C> struct Pair16Shape : Pair16ShapeOf<C == 64 ? NR_P16_64 : C == 128 ? NR_P16_128 : C == 256 ? NR_P16_256 : NR_P16_512> {};
+template<int C> struct Pair16Shape : Pair16ShapeOf<C == 64 ? NR_P16_64 : C == 128 ? NR_P16_128 : C == 256 ? NR_P16_256 : NR_P16_512> { static constexpr int windows = 1; };
+// The same tiles with two windows in a CTA of twice the warps, at 128 and 256 channels: the engine takes them where a product is an
+// m16n8k16 (Engine::two16_, NR_V2_TWO). Machine A, nodes in ms, encoder and decoder, one window -> two: m16n8k16 0.522, 0.566 ->
+// 0.494, 0.521 and 0.507, 0.602 -> 0.504, 0.516; m16n8k8, bound by its products, 0.733, 0.757 -> 0.756, 0.778 and 0.718, 0.782 ->
+// 0.714, 0.766. At 64 channels two windows are slower in every shape (shared memory).
+template<int C> struct Pair16Two : Pair16ShapeOf<C == 128 ? 821112 : C == 256 ? 842222 : 0> { static constexpr int windows = 2; };
 template<int C> struct Dw16Shape {
     static constexpr int code = C == 64 ? NR_D16_64 : C == 128 ? NR_D16_128 : C == 256 ? NR_D16_256 : NR_D16_512;
     static constexpr int rows = code / 10, units = code % 10, groups = C == 512 ? 8 : C / 32;

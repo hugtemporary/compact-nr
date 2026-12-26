@@ -579,6 +579,9 @@ Pictures: `swarm/r4/prune/pictures/` (local).
 **Ported to the merged engine on 2026-12-24** (`docs/reports/round4/narrow.md`, sources in `swarm/r4/narrow/native/`, not in `native/`): 6.15 to 5.45 ms at 1080p,
 frames of `prune` bit for bit. Without a `.narrow` file that DLL is today's engine bit for bit, so one DLL can serve both networks. What is left to
 decide is only the network: the user's verdict in game.
+**In the engine since round 5 (2026-12-26, NATIVE §N21), on both paths, off without a file.** −0.82 to −1.02 ms on V1, −1.9 to −2.1 on `m16n8k16`, −2.2 to −2.7 on SM75 on A (five runs, machine A). Gate of `narrow_r5_96` on V1: WORSE by four rules (synthetic set ×1.28, its
+worst frame and bright areas; bright areas of seq-003135), the six real sets at ×0.43 to ×0.77 of the FP8 error. On V2 its distance to the 32-channel network is 2.5e-5 to 7.3e-5, a fifth to a little over a half of
+the FP8 path's. Pictures: `native/out/examples_narrow/v1`, `v2`. What it would need to pass: a refit on the weights that ship.
 
 ### O21. Which FP8 weights ship: calibrated rounding of the original, or nr-dropin's `qat_v5_step100`? (opened 2026-12-24) — answered 2026-12-24 (D29)
 Both run on this engine at the same speed (6.14 ms; since §N16 the QAT weights' own `.qcal` carries the term counts). Against
@@ -647,6 +650,12 @@ A stage on its kernels loses on the frame of machine A even where its kernels ar
 `ffn_expmid`, `ffn_row` (not `_up`) and `down_row` could be cut by shifted pointers and smaller row counts; the kernels with a
 vertical reach need a first-row argument in the generator, a change to vendored files. Worth doing only if a card shows
 those kernels ahead: decide with the tester's `flow0`, `p60flow0` and `p255flow0`.
+**Answered for machine A by round 5 (NATIVE §N21)**: the 512 and 256-channel levels (`NR_PTX=12`) run in the bands and beat ours on the frame. The levels of 128 and 64 channels stay whole: their kernels are
+slower by the nodes. **Open, for the user: is `NR_PTX=12` the default of the FP16 path?** It is another rounding, as close to PyTorch as today's; not timed on an RTX 20 or 30.
+
+### O29. Is small padding the default? (opened 2026-12-26)
+`NR_PADDING=small` (NATIVE §N16) takes 0.15 to 0.21 ms off V1 (one run of five: 0.08), 0.25 to 0.32 off `m16n8k16`, 0.28 to 0.48 off SM75 on A at 1080p (machine A, five runs; paced on V1 and `m16n8k16`, the third path's frame is about as long as the period). The gate says WORSE on V1 (seq-004102 ×1.15 and 0.4 codes darker, the six photographs ×1.07; the other sets pass); on V2 the picture is 4e-6 to 7e-6 from the
+default's, one set 0.38 codes darker. Pictures: `native/out/examples_padding/v1`, `v2`. Off until the user decides.
 
 ### O28. How does the DLL tune itself? (opened 2026-12-25) — answered 2026-12-25 (D45)
 The user's aim: the DLL alone in a folder, and the network runs as fast as the card allows; so the autotuner has to run

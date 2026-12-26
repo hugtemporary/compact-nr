@@ -29,6 +29,9 @@
 //     entries 32..35  project, output tile q: k chunks 0..3
 //     entries 36..39  value, the same
 //   (a k chunk is 8 columns; a lane holds columns 2j, 2j + 1 of it for weight row g of the tile).
+//   PLACE bit 2 (r5/h32): the value row's neighbours come through warp shuffles, only a warp's two outer pixels through shared
+//   memory: 6 912 bytes a CTA less with four warps. The same bits. With NR_V2_WIDE only (engine.cu), for a Turing SM, where PLACE 0
+//   to 2 hold two CTAs of four warps: 1, eight warps, at most 128 registers and 23.6 to 30.9 KB, two CTAs; 2, four warps, three CTAs.
 //   PLACE says where they live in the row loop: 0 all in shared memory (20 480 bytes a CTA); bit 0: expand in
 //   registers (64 of them, 8 192 bytes less); bit 1: value in registers (16, 2 048 bytes less); 8 (diagnostic): all
 //   read from global memory (measured slower: REPORT.md). The engine launches the placement that puts the most
@@ -149,12 +152,23 @@ __device__ __forceinline__ void mma_chunk(unsigned& d0, unsigned& d1, const unsi
 // EDGE (NR_V2_EDGE; `io` is read only then). MODE 3: `src` is the 16-byte field of features_h16, from which the lanes
 // build the lift's A operand as features_h stores it. MODE 1: the compose runs here, on the lanes that hold the
 // head's result, and writes the picture and the history; `dst` is not written and compose4 does not run. Same bits.
+// r5/h32: the same kernels with the frame's launch fixed at compile time (FIXED below), same bits, fewer instructions: MODE 0, EDGE 1
+// without a merge and 3 with one; MODE 2, EDGE 1; MODE 1 and 3, EDGE 9 (1 with the bit of value 8).
+// r5/h32: MODE 0 beside the 16-channel ends of narrow16_f16.cuh, states in fragment order. EDGE 2: `src`, the skip of the
+// merge, is a 16-channel field, and merge.skip_gain points at the words of its 32 x 16 matrix (2 quads a lane: output tile q
+// and k chunk c at word 2q + c). EDGE 4: `dst` is a 16-channel field; entries 32..35 of the table are its 16 x 64 matrix on
+// [convolution | state after the feed-forward], output tile q and k chunks 4K..4K + 3 at entry 32 + 2K + q; no gain.
 template<int WARPS, int MODE, int PLACE, int ABL = 0, int EDGE = 0>
-__global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width, int height, int band, Block32H w, Merge32 merge, int order, Compose32 io) {
-    constexpr bool HEAD = MODE == 1, POOL = MODE >= 2, LIFT = MODE == 3, MERGE = MODE < 2;
-    constexpr bool COMPACT = LIFT && EDGE, COMPOSE = HEAD && EDGE;
+__global__ __launch_bounds__(WARPS == 8 ? 256 : 0, WARPS == 8 ? 2 : 0) void onepass32_h(   // eight warps: at most 128 registers, two CTAs on any card (0: no bound)
+    const Half* src, Half* dst, Half* pooled, int width, int height, int band, Block32H w, Merge32 merge, int order, Compose32 io) {
+    constexpr bool HEAD = MODE == 1, POOL = MODE >= 2, LIFT = MODE == 3, MERGE = MODE < 2 && !(MODE == 0 && (EDGE == 1 || EDGE == 4));
+    constexpr bool COMPACT = LIFT && (EDGE & 1), COMPOSE = HEAD && (EDGE & 1);
+    constexpr bool SKIP16 = MODE == 0 && EDGE == 2, OUT16 = MODE == 0 && EDGE == 4;   // r5/h32
+    // r5/h32: FIXED: the frame's own launch, known to the compiler: states in fragment order (`order` 0; the pooled field of MODE 2 and
+    // the low rows of MODE 0 natural), a merge always (HEAD: with both gains; MODE 0: EDGE 2, 3, no up gain) or never.
+    constexpr bool FIXED = HEAD || LIFT ? (EDGE & 8) != 0 : EDGE != 0;
     constexpr int PX = 16 * WARPS, LEFT = POOL ? 2 : 1, INNER = POOL ? PX - 4 : PX - 2, CELL = 64, STRIDE = (PX + 2) * CELL;
-    constexpr bool GLOBAL = PLACE == 8, E_REG = !GLOBAL && (PLACE & 1), V_REG = !GLOBAL && ((PLACE & 2) || HEAD);
+    constexpr bool GLOBAL = PLACE == 8, SHUFFLE = !GLOBAL && (PLACE & 4), E_REG = !GLOBAL && (PLACE & 1), V_REG = !GLOBAL && ((PLACE & 2) || HEAD);
     // Entries [FIRST, LAST) of the table are copied to shared memory. The head kernel has no project; the lift
     // kernel has its own expand (Block32H::lift_table).
     constexpr int FIRST = GLOBAL ? 40 : E_REG || LIFT ? 16 : 0, LAST = GLOBAL ? 40 : HEAD ? 32 : V_REG ? 36 : 40;
@@ -162,7 +176,8 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
     extern __shared__ alignas(16) Byte launch_area[];
     __shared__ Quad32 lows_head[HEAD ? WARPS : 1][HEAD ? 2 : 1][HEAD ? 36 : 1];   // MODE 1 always merges: its rows are static
     __shared__ Quad32 gains[2][4];                        // skip and up gains
-    __shared__ alignas(16) Byte ring[2][STRIDE];          // value rows y - 1 and y: pixel p, lane j at (p + 1) * 64 + 16j
+    __shared__ alignas(16) Byte ring[2][SHUFFLE ? 16 : STRIDE];   // value rows y - 1 and y: pixel p, lane j at (p + 1) * 64 + 16j
+    __shared__ Quad32 ends[2][SHUFFLE ? WARPS + 2 : 1][2][4];     // SHUFFLE: of each row, a warp's pixels 0 and 15 (warp + 1), zero outside
     __shared__ Quad32 table[ENTRIES * 32];
     __shared__ Quad32 lift_weights[LIFT ? 10 * 32 : 1];
     __shared__ Quad32 taps[9][4];                         // [tap][j]: the lane's two columns of each of the four tiles
@@ -172,8 +187,9 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
     const int y0 = (order >> 8) + static_cast<int>(blockIdx.y) * band;   // order >> 8: the launch's first row (flow.cuh)
     const bool in0 = xs + local >= 0 && xs + local < width;
     const bool in1 = xs + local + 8 >= 0 && xs + local + 8 < width;
-    const bool natural_in = order & 1, natural_out = order & 2;
-    const bool natural_pool = natural_out || (order & 16), natural_low = natural_in || (order & 32);
+    const bool natural_in = !FIXED && (order & 1), natural_out = !FIXED && (order & 2);
+    const bool natural_pool = FIXED ? MODE == 2 : natural_out || (order & 16), natural_low = FIXED ? MODE == 0 : natural_in || (order & 32);
+    const bool merges = FIXED ? MERGE : merge.low != nullptr, raises = FIXED ? HEAD : merge.up_gain != nullptr;
     const Quad32* const global_table = reinterpret_cast<const Quad32*>(w.table) + lane;
     for (int i = threadIdx.x; i < (LAST - FIRST) * 32; i += blockDim.x) table[i] = reinterpret_cast<const Quad32*>(w.table)[FIRST * 32 + i];
     // Entry e of this lane, wherever it lives.
@@ -186,6 +202,11 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
     if constexpr (V_REG) {
         #pragma unroll
         for (int q = 0; q < 4; ++q) BV[q] = global_table[(36 + q) * 32];
+    }
+    unsigned BN[SKIP16 ? 8 : 1];   // r5/h32
+    if constexpr (SKIP16) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) BN[i] = reinterpret_cast<const Quad32*>(merge.skip_gain)[(i / 4) * 32 + lane].v[i % 4];
     }
     if constexpr (HEAD) {
         BH[0] = reinterpret_cast<const Quad32*>(w.head_table)[lane];
@@ -206,15 +227,16 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
         for (int q = 0; q < 4; ++q) tap.v[q] = word(w.taps + (threadIdx.x / 4) * 32 + 8 * q + 2 * (threadIdx.x % 4));
         taps[threadIdx.x / 4][threadIdx.x % 4] = tap;
     }
-    for (int i = threadIdx.x; i < 2 * STRIDE / 16; i += blockDim.x) reinterpret_cast<Quad32*>(ring[0])[i] = Quad32{};
+    if constexpr (SHUFFLE) for (int i = threadIdx.x; i < 16 * (WARPS + 2); i += blockDim.x) ends[0][0][0][i] = Quad32{};
+    else for (int i = threadIdx.x; i < 2 * STRIDE / 16; i += blockDim.x) reinterpret_cast<Quad32*>(ring[0])[i] = Quad32{};
     unsigned head_keep[2] = {0u, 0u};                                  // HEAD: the head of the previous row's state
     unsigned fg[4], ag[4], keep[4][2], above[POOL ? 4 : 1][2] = {};
     if constexpr (MERGE) {
-        if (merge.low) {
+        if (merges) {
             for (int i = threadIdx.x; i < 32; i += blockDim.x) {
                 const int channel = natural_in ? i : fragment_channel32(i);
-                reinterpret_cast<Half*>(gains[0])[i] = merge.skip_gain[channel];
-                reinterpret_cast<Half*>(gains[1])[i] = merge.up_gain ? merge.up_gain[channel] : __float2half_rn(1.f);
+                reinterpret_cast<Half*>(gains[0])[i] = SKIP16 ? __float2half_rn(0.f) : merge.skip_gain[channel];
+                reinterpret_cast<Half*>(gains[1])[i] = raises ? merge.up_gain[channel] : __float2half_rn(1.f);
             }
             __syncthreads();
         }
@@ -241,7 +263,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
     // The source row of step s + 1 is read at the top of step s and waits in registers while step s computes.
     // LIFT: the field is 32 bytes per pixel, the lift's A operand itself (features_h): a lane reads its 8 bytes
     // of pixel g and of pixel g + 8.
-    constexpr int CHUNKS = 2, FIELD = LIFT ? 16 : 32;
+    constexpr int CHUNKS = 2, FIELD = LIFT || SKIP16 ? 16 : 32;
     Quad32 ahead[CHUNKS];
     // COMPACT: the lane's second chunk is a pair of conditioning values (lanes j > 0), the same for every pixel of the
     // frame; its first chunk is noise 0, 1 (j = 0), noise 2 and the constant 1 (j = 1), the colour's r, g (j = 2), the
@@ -274,7 +296,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
             const int p = xs + local + 8 * i;
             ahead[i] = Quad32{};
             if (y >= 0 && y < height && p >= 0 && p < width) {
-                if constexpr (LIFT) {
+                if constexpr (LIFT || SKIP16) {
                     const Pair32 pair = reinterpret_cast<const Pair32*>(origin)[lane + 32 * i];
                     ahead[i].v[0] = pair.v[0];
                     ahead[i].v[1] = pair.v[1];
@@ -313,7 +335,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
         if (lane < 16) reinterpret_cast<unsigned*>(lows[warp][n & 1] + 32)[lane] = low_ahead9;
     };
     if constexpr (MERGE) {
-        if (merge.low) {
+        if (merges) {
             low_have = ((y0 - 2) >> 1) + 1;
             fetch_low(low_have - 1);
             keep_low(low_have - 1);
@@ -366,7 +388,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
             }
         }
         if constexpr (MERGE) {
-            if (merge.low && ((y - 1) >> 1) + 1 > low_have) {
+            if (merges && ((y - 1) >> 1) + 1 > low_have) {
                 keep_low(++low_have);
                 fetch_low(low_have + 1);
             }
@@ -400,7 +422,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                 }
             } else {
                 if constexpr (MERGE) {
-                    if (merge.low) {
+                    if (merges) {
                         const int low_row = (y - 1) >> 1;
                         const Quad32 skip_gain = gains[0][j];
                         Quad32 fresh_top[2], fresh_rise[2];
@@ -421,7 +443,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                                     __half2 above_row = __hfma2(fx, __hsub2(h2(b.v[n]), h2(a.v[n])), h2(a.v[n]));
                                     __half2 below_row = __hfma2(fx, __hsub2(h2(f.v[n]), h2(e.v[n])), h2(e.v[n]));
                                     __half2 rise = __hsub2(below_row, above_row);
-                                    if (merge.up_gain) {
+                                    if (raises) {
                                         above_row = __hmul2(above_row, h2(up_gain.v[n]));
                                         rise = __hmul2(rise, h2(up_gain.v[n]));
                                     }
@@ -437,12 +459,21 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                             #pragma unroll
                             for (int n = 0; n < 4; ++n) {
                                 const __half2 up = __hfma2(fy, h2(merge_rise[i].v[n]), h2(merge_top[i].v[n]));
+                                if constexpr (SKIP16) x[n][i] = p >= 0 && p < width ? bits(up) : 0u;   // r5/h32
+                                else
                                 row[i].v[n] = p >= 0 && p < width ? bits(__hfma2(h2(row[i].v[n]), h2(skip_gain.v[n]), up)) : 0u;
                             }
                         }
                     }
                 }
-                if (natural_in) {
+                if constexpr (SKIP16) {   // r5/h32: up + matrix * skip
+                    const unsigned skip[2][2] = {{row[0].v[0], row[1].v[0]}, {row[0].v[1], row[1].v[1]}};
+                    #pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) mma_chunk(x[q][0], x[q][1], skip, &BN[2 * q], c);
+                    }
+                } else if (natural_in) {
                     #pragma unroll
                     for (int i = 0; i < CHUNKS; ++i) tiles[lane + 32 * i] = row[i];
                     __syncwarp();
@@ -492,6 +523,17 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                     for (int e = 0; e < 4; ++e) mma_chunk<ABL != 3 && ABL != 8>(hid[e][0], hid[e][1], x, be[e].v, c);
                 }
             }
+            if constexpr (SKIP16 || OUT16) {
+                // r5/h32: x + |x| (1 - t t), t = max(1 - |x| / 4, 0): the same polynomial in three operations, other roundings (narrow16_f16.cuh).
+                __half2 bend[8];
+                const __half2 one = __float2half2_rn(1.f), slope = __float2half2_rn(-0.25f);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) bend[t] = __hfma2_sat(__habs2(h2(hid[t / 2][t % 2])), slope, one);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) bend[t] = __hfma2(__hneg2(bend[t]), bend[t], one);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) hid[t / 2][t % 2] = bits(__hfma2(__habs2(h2(hid[t / 2][t % 2])), bend[t], h2(hid[t / 2][t % 2])));
+            } else {
             // SiLU, one operation at a time over the eight registers (see mma_chunk on why).
             __half2 size[4][2], poly[4][2];
             #pragma unroll
@@ -508,6 +550,7 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                 if constexpr (ABL == 1) continue;
                 hid[e][0] = bits(__hfma2(size[e][0], poly[e][0], h2(hid[e][0])));
                 hid[e][1] = bits(__hfma2(size[e][1], poly[e][1], h2(hid[e][1])));
+            }
             }
             #pragma unroll
             for (int q = 0; q < 4; ++q) bc[q] = (ABL == 6 || ABL == 8) ? variant(fixed, 16 + 4 * G + q) : mine[(16 + 4 * G + q) * 32];
@@ -542,8 +585,13 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
             }
         }
         Byte* const line = cell + (step & 1) * STRIDE;
+        if constexpr (SHUFFLE) {
+            if (g == 0) ends[step & 1][warp + 1][0][j] = Quad32{{d[0][0], d[1][0], d[2][0], d[3][0]}};
+            if (g == 7) ends[step & 1][warp + 1][1][j] = Quad32{{d[0][1], d[1][1], d[2][1], d[3][1]}};
+        } else {
         *reinterpret_cast<Quad32*>(line) = Quad32{{d[0][0], d[1][0], d[2][0], d[3][0]}};
         *reinterpret_cast<Quad32*>(line + 8 * CELL) = Quad32{{d[0][1], d[1][1], d[2][1], d[3][1]}};
+        }
         if constexpr (ABL != 7) __syncthreads();
         const int rc = y - 1;                                          // convolution and output row
         // Depthwise 3x3 (FP16 taps and accumulation) of value row y at its three roles, in the reference's tap order.
@@ -552,10 +600,23 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
             // One row of taps at a time (12 registers of taps instead of 36): the output row first, which frees
             // `centre` for the next row's sum, which frees `top`.
             Quad32 side[2][2];
+            if constexpr (SHUFFLE) {
+                // The neighbours g - 1 and g + 1 sit in the lanes four before and after; pixels 7 and 8 are neighbours across the two halves.
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    side[0][0].v[n] = __shfl_sync(0xffffffffu, d[n][0], lane + 28);
+                    side[1][0].v[n] = __shfl_sync(0xffffffffu, g == 7 ? d[n][0] : d[n][1], lane + 28);
+                    side[0][1].v[n] = __shfl_sync(0xffffffffu, g == 0 ? d[n][1] : d[n][0], lane + 4);
+                    side[1][1].v[n] = __shfl_sync(0xffffffffu, d[n][1], lane + 4);
+                }
+                if (g == 0) side[0][0] = ends[step & 1][warp][1][j];
+                if (g == 7) side[1][1] = ends[step & 1][warp + 2][0][j];
+            } else {
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 side[h][0] = *reinterpret_cast<const Quad32*>(line + (8 * h - 1) * CELL);
                 side[h][1] = *reinterpret_cast<const Quad32*>(line + (8 * h + 1) * CELL);
+            }
             }
             if constexpr (ABL == 2) {
                 #pragma unroll
@@ -617,6 +678,23 @@ __global__ void onepass32_h(const Half* src, Half* dst, Half* pooled, int width,
                         const int s = local + 8 * h;
                         if (s >= LEFT && s < LEFT + INNER && xs + s < width) put_word(target + 32 * h, out[h]);
                     }
+                }
+            } else if constexpr (OUT16) {   // r5/h32
+                unsigned o[2][2] = {};
+                #pragma unroll
+                for (int K = 0; K < 2; ++K) {
+                    const Quad32 bo[2] = {mine[(32 + 2 * K) * 32], mine[(33 + 2 * K) * 32]};
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        #pragma unroll
+                        for (int q = 0; q < 2; ++q) mma_chunk(o[q][0], o[q][1], K ? keep : conv, bo[q].v, c);
+                    }
+                }
+                Pair32* const target = reinterpret_cast<Pair32*>(dst + (static_cast<ptrdiff_t>(rc) * width + xs + 16 * warp) * 16);
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int s = local + 8 * h;
+                    if (s >= LEFT && s < LEFT + INNER && xs + s < width) target[lane + 32 * h] = Pair32{{o[0][h], o[1][h]}};
                 }
             } else {
                 Quad32 bp[4];

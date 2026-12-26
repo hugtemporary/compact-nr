@@ -4,6 +4,7 @@
 #   RTX 20   native/out/kit_rtx20/ and .zip. Builds the SM75-only DLL (compact_nr_sm75.dll) with every launchable
 #            variant of the candidate pack embedded, so that the plan the tuner finds on the card runs with no second
 #            build. No weights: the tester has his own. Needs CUDA_PATH; about two minutes.
+#            KIT_ENGINE=<dll> in front: takes that SM75-only DLL (built with the pack's variants) and builds nothing.
 #   --cards  native/out/kit_cards/ and .zip. Builds nothing: takes the released engine, the one-file DLL with the model
 #            inside (default ngx/out/onefile_model/nvngx_dlssnr.dll, made by ngx\build.ps1 -OneFile -Weights), as
 #            compact-nr.dll, and adds card_test.py, the one command that runs every step and writes one file. No weights
@@ -26,12 +27,16 @@ if [ "$1" = "--cards" ]; then
 else
   N=kit_rtx20; K=native/out/$N; README=tools/kit_readme.txt; P="${1:-native/out/pack_rtx20.zip}"
   [ -f "$P" ] || { echo "no pack at $P: make one with tools/ptx/candidates.py, or name it"; exit 2; }
-  : "${CUDA_PATH:?set CUDA_PATH to the CUDA Toolkit}"
-  V=native/build/kit_variants; rm -rf "$V"
-  $PY tools/ptx/pack_variants.py "$P" "$V"
-  NR_PTX_VARIANTS="$(cygpath -w "$R/$V")" powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Sm75Only -Out kit_sm75.dll
+  if [ -z "$KIT_ENGINE" ]; then
+    : "${CUDA_PATH:?set CUDA_PATH to the CUDA Toolkit}"
+    V=native/build/kit_variants; rm -rf "$V"
+    $PY tools/ptx/pack_variants.py "$P" "$V"
+    NR_PTX_VARIANTS="$(cygpath -w "$R/$V")" powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1 -Sm75Only -Out kit_sm75.dll
+    KIT_ENGINE=native/out/kit_sm75.dll; BUILT=1
+  fi
   rm -rf "$K"; mkdir -p "$K/licenses/nr-dropin"
-  mv native/out/kit_sm75.dll "$K/compact_nr_sm75.dll"; rm -f native/out/kit_sm75.lib native/out/kit_sm75.exp
+  cp "$KIT_ENGINE" "$K/compact_nr_sm75.dll"
+  [ -z "$BUILT" ] || rm -f native/out/kit_sm75.dll native/out/kit_sm75.lib native/out/kit_sm75.exp
 fi
 cp tools/bench/card.py tools/dropin_pack.py tools/tune_card.py tools/tune_engine.py tools/ptx/tune_ptx.py tools/ptx/cudrv.py \
    tools/selftest.py tools/selftest_expected.txt "$K/"

@@ -13,6 +13,9 @@
 //   onepass32_e4                 `order` >> 8, the launch's first row, and `band`
 //   window_pair_e4               the window grid's `top` (eight less for every row of windows in front of the band)
 //   first32_e4, last32_e4        `row0` and `band` (edges32.cuh; last32_e4 is HEAD and COMPOSE in one)
+//   narrow16_e4                  `start` and `band` (narrow16.cuh)
+//   enc16_e4                     as duo32_e4 (enc16.cuh; the narrow encoder's two blocks, POOL with a reach of two rows)
+//   last16_e4                    `row0` and `band` (last16.cuh; HEAD and COMPOSE in one)
 //   duo32_e4                     `start`, `rows`, `jobs` and `round` (duo32.cuh; two blocks in one: POOL or MERGE with a reach of two rows)
 // The FP16 path (V2; merge with nr-dropin, track t8) has the same shape and the same arguments in other places:
 //   features_h16, compose4, dw16  `start`
@@ -24,6 +27,12 @@
 //                                 merge swarm 2, track f16). FRONT reads what PAIR reads and writes the windows' scratch
 //                                 only; BACK reads that scratch and writes what PAIR writes, so a band of BACK waits for
 //                                 the bands of FRONT that hold its rows of windows. Each level has a scratch buffer of its own.
+// nr-dropin's kernels of the levels of 512 and 256 channels (NR_PTX bits 4 and 8; r5/hmid), one kind, TOKENS:
+//   products, ffn_expmid,         pointers moved on by the rows in front of the band, and a smaller count of tokens
+//   mlp_split_l4, pool2_f16,
+//   down_row, window_attn_f16     the same; the last one only with the window grid at the top (it is, with this network)
+//   dwconv3x3_*_rows,             `row0` and `row1`, with the pointers of the whole field: their rows reach into other bands'
+//   upsample_add_f16_rows
 // A kernel that is not one of these, or whose arguments are not the ones below, stays whole and waits for everything in
 // front of it: an unknown kernel costs time, not correctness.
 //
@@ -54,7 +63,7 @@ inline void ok(CUresult r, const char* what) {
     if (r != CUDA_SUCCESS) throw std::runtime_error(std::string("graph bands: ") + what + " (" + std::to_string(r) + ")");
 }
 
-enum Kind { OTHER, FEATURES, LIFT, POOL, PLAIN, MERGE, HEAD, PAIR, DEPTHWISE, COMPOSE, FRONT, BACK };   // LIFT to HEAD: onepass32_e4
+enum Kind { OTHER, FEATURES, LIFT, POOL, PLAIN, MERGE, HEAD, PAIR, DEPTHWISE, COMPOSE, FRONT, BACK, TOKENS };   // LIFT to HEAD: onepass32_e4; TOKENS: nr-dropin's kernels
 
 struct Dims { int width, height, padded_width, padded_height; };   // Geometry (kernels.cuh)
 struct Grid { int width, height, columns, top, left; };            // Windows (attention.cuh)
@@ -80,13 +89,30 @@ struct Kernel {
     int head_at = 12, tail_at = 13; // PAIR: the arguments that are PairHead (its first member: the input) and PairTail (its last: the value field)
     int scratch_at = -1;            // PAIR on window_pair16: the argument that is the windows' scratch buffer, and
     size_t slot = 0;                // the bytes of it that one window owns (0: none)
+    int windows_at = -1, per_cta = 1;   // window_pair16: the argument that is the launch's windows; windows per CTA (r5/hmid)
     int value_unit = 1;             // PAIR: bytes a channel of the value field it writes (E4M3: 1; FP16 path: 2)
     int tiles_at = -1;              // FRONT, BACK: the argument that is the launch's row tiles (four a window)
     bool packed = true;             // the first row is above the low 8 bits of its argument (onepass32_e4's `order`)
     int reach = 1;                  // LIFT to HEAD: rows of its input above and below a row of its output that count
     int spare = 0;                  // and rows below those that it fetches and does not use
-    bool parts = false;             // duo32_e4: the rows of all strips are one list, cut into as many parts as there are CTAs
+    bool skip16 = false, out16 = false;   // onepass32_e4: its skip, its result is a state of 16 channels (narrow16.cuh)
+    int tall = 0;                   // LIFT to HEAD: rows per CTA to aim at (0: Options::band_rows)
+    bool parts = false;             // duo32_e4, enc16_e4: the rows of all strips are one list, cut into as many parts as there are CTAs
     bool composes = false;          // HEAD on onepass32_h with EDGE: it writes the picture and the history too
+    // TOKENS (r5/hmid). `moves`: the pointer arguments that go with the first row, and the bytes they move by per token of this kernel.
+    struct Move { int arg; long long bytes; };
+    std::vector<Move> moves;
+    int grain = 1;                  // what a row counts for in this kernel's bands: 1; TOKENS: its tokens, so that a band of a
+                                    // product ends where one of its CTAs does (at 512 channels a row is 60 tokens, a CTA 64 to 192)
+    int span() const { return rows * grain; }
+    int tokens = 0;                 // products: tokens of the field, until its sides are known
+    int count_at = -1, count = 0;   // the argument that says how much there is, and what a token (products) or a row (the others) adds to it
+    int rows_at = -1;               // or the arguments `row0` and `row1`
+    int scale = 0;                  // 1: reads a field of twice the height (2x2 pooling), -1: of half the height (merge), and its own
+    int halo = 0;                   // rows of the input above and below
+    int align = 0;                  // rows a band must be a multiple of; 0: a CTA's tokens (products)
+    long long units = 1; int tile = 0;   // work of a row (products: of a token), and of a CTA in the same unit, along the grid's axis
+    bool along_y = false;           // that axis
     template<class T> T& arg(size_t i) { return *reinterpret_cast<T*>(args[i].data()); }
     template<class T> const T& arg(size_t i) const { return *reinterpret_cast<const T*>(args[i].data()); }
 };
@@ -107,12 +133,109 @@ inline std::vector<int> integers(const std::string& name, const char* key) {
     return v;
 }
 
+// r5/hmid: nr-dropin's kernels of 512 and 256 channels. False: not one of them. The kind stays OTHER for one whose shape is not known.
+// The arguments are those of the generators' "Params:" lines, the grids those of ptx::Modules::product and Engine::ptx_block.
+inline bool read_tokens(Kernel& k) {
+    const std::string& n = k.name;
+    auto starts = [&](const char* p) { return n.rfind(p, 0) == 0; };
+    const bool wide = starts("gemm_wide_f16_"), frag = starts("gemm_frag_f16_k8_"), generic = starts("gemm_f16_") && n.find("_f16acc") != std::string::npos;
+    const bool expmid = starts("ffn_expmid_"), split = starts("mlp_split_l4_"), window = starts("window_attn_f16_"), dw = starts("dwconv3x3_") && n.find("_rows") != std::string::npos;
+    const bool merge = starts("upsample_add_f16_rows"), down = starts("down_row_c128_"), pool = n.find("pool2_f16") != std::string::npos;
+    if (!(wide || frag || generic || expmid || split || window || dw || merge || down || pool)) return false;
+    size_t offset = 0, size = 0;
+    std::vector<size_t> sizes;
+    while (cuFuncGetParamInfo(k.params.func, sizes.size(), &offset, &size) == CUDA_SUCCESS) sizes.push_back(size);
+    const size_t want = wide ? (n.find("_res") != std::string::npos ? 9 : 7) : frag ? 10 : generic ? 9 : expmid || split ? 6 : window ? 9 : dw ? 8 : merge ? 11 : 5;
+    const bool fold = starts("ffn_expmid_") && n.find("_fold_") != std::string::npos;   // expand * down on the pooled field: K of its own
+    if (!k.params.kernelParams || sizes.size() != want + fold) return true;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const auto* from = static_cast<const unsigned char*>(k.params.kernelParams[i]);
+        k.args.emplace_back(from, from + sizes[i]);
+    }
+    auto num = [&](size_t i) { return k.arg<int>(i); };
+    int c = 0;
+    if (wide || frag || generic) {
+        // Out[M][N] = A[M][K] B[N][K]^T (+ residual [M][N]): [M][N] is the level's field, K or N its channels.
+        const size_t at = wide ? 3 : 5, residual = wide ? 7 : 3;
+        const int N = num(at + 1), K = num(at + 2);
+        c = N == 3 * K ? K : std::max(N, K);
+        if (std::sscanf(n.c_str() + (wide ? 14 : frag ? 17 : 9), "%d", &k.tile) != 1 || k.tile < 1 || k.params.gridDimZ != 1) return true;
+        k.tokens = num(at);
+        k.count_at = static_cast<int>(at);
+        k.up = K == 2 * N;
+        k.along_y = frag && num(9);
+        k.moves = {{0, 2ll * K}, {2, 2ll * N}};
+        if (residual < k.args.size() && k.arg<void*>(residual)) k.moves.push_back({static_cast<int>(residual), 2ll * N});
+    } else if (expmid || split) {
+        c = expmid ? num(5) : 64 * num(5);
+        k.tokens = num(4);
+        k.count_at = 4;
+        k.tile = 128;
+        k.along_y = starts("ffn_expmid_frag");
+        k.moves = {{0, 2ll * (fold ? num(6) : c)}, {3, 2ll * c}};
+    } else if (window) {
+        c = 32 * num(6);
+        if (num(7)) return true;   // a grid that starts above the field
+        k.width = num(4); k.height = num(5);
+        k.count_at = 5; k.count = 1;
+        k.align = k.tile = 8; k.units = 1; k.along_y = true;
+        k.moves = {{0, 6ll * c}, {3, 2ll * c}};
+    } else if (dw || merge) {
+        c = num(dw ? 5 : 7);
+        k.width = num(dw ? 3 : 5); k.height = num(dw ? 4 : 6);
+        k.rows_at = dw ? 6 : 9;
+        if (num(k.rows_at) || num(k.rows_at + 1) != k.height) return true;
+        k.scale = dw ? 0 : -1;
+        k.halo = dw ? 1 : 0;
+        k.units = static_cast<long long>(k.width) * (c / 8);
+        k.tile = k.params.blockDimX;
+        k.align = 1;
+    } else if (down) {
+        c = 256;
+        k.width = num(3); k.height = num(4);
+        k.count_at = 4; k.count = 1;
+        k.scale = 1;
+        k.tile = (k.height + k.params.gridDimY - 1) / k.params.gridDimY; k.units = 1; k.along_y = true;   // rows a CTA: the captured launch's
+        k.align = k.tile;
+        k.moves = {{0, 4ll * (c / 2)}, {2, 2ll * c}};   // two rows of twice the width
+    } else {   // pool2_f16: input, output, width, height (of the input), channels
+        c = 2 * num(4);
+        k.width = num(2) / 2; k.height = num(3) / 2;
+        k.count_at = 3; k.count = 2;
+        k.scale = 1;
+        k.units = static_cast<long long>(k.width) * (c / 16);
+        k.tile = k.params.blockDimX;
+        k.align = 1;
+        k.moves = {{0, 4ll * (c / 2)}, {1, 1ll * c}};
+    }
+    if (c != 512 && c != 256) return true;
+    if (k.scale == 1) for (auto& m : k.moves) if (m.arg == 0) m.bytes *= 2;
+    k.channels = c;
+    k.rows = k.height;
+    k.kind = TOKENS;
+    return true;
+}
+// The sides of the products' fields, which their arguments do not name: those of a kernel of the chain with as many tokens. Then
+// the moves become bytes a row.
+inline void size_tokens(std::vector<Kernel>& chain) {
+    for (Kernel& k : chain) {
+        if (k.kind != TOKENS || !k.tokens) continue;
+        for (const Kernel& other : chain) if ((other.kind == TOKENS || other.kind == PAIR || other.kind == DEPTHWISE) && !other.tokens && other.width * other.height == k.tokens) {
+            k.width = other.width; k.height = k.rows = other.height;
+        }
+        if (!k.width) { k.kind = OTHER; continue; }
+        k.count = 1;
+    }
+    for (Kernel& k : chain) if (k.kind == TOKENS) k.grain = k.width;
+}
+
 inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
     Kernel k;
     ok(cuGraphKernelNodeGetParams(node, &k.params), "kernel parameters");
     k.source = node;
     const char* name = nullptr;
     k.name = cuFuncGetName(&name, k.params.func) == CUDA_SUCCESS && name ? name : "?";
+    if (read_tokens(k)) return k;
     const Signature* s = nullptr;
     for (const Signature& known : signatures) if (k.name.find(known.key) != std::string::npos) s = &known;
     if (!s || !k.params.kernelParams || k.params.gridDimZ != 1) return k;
@@ -132,20 +255,27 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.width = k.arg<Dims>(1).padded_width;
         k.height = k.rows = k.arg<Dims>(1).padded_height;
         k.cell = k.params.blockDimX;
+    } else if (key == "warp_h" && shaped({{1, sizeof(Dims)}, {6, 4}}, 7)) {   // r5/h32: features_h16 without its field: rows of the picture
+        k.kind = FEATURES;
+        k.width = k.arg<Dims>(1).width;
+        k.height = k.rows = k.arg<Dims>(1).height;
+        k.cell = k.params.blockDimX;
     } else if (key == "compose4" && shaped({{1, sizeof(Dims)}, {6, 4}}, 7)) {
         k.kind = COMPOSE;
         k.width = k.arg<Dims>(1).width;
         k.height = k.rows = k.arg<Dims>(1).height;
         k.cell = k.params.blockDimX;
-    } else if (key == "onepass32_e4" && t.size() == 5 && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
+    } else if (key == "onepass32_e4" && t.size() >= 5 && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
         const bool merge = k.arg<void*>(7) != nullptr;   // Merge32::low
         const bool compose = k.arg<void*>(9) != nullptr;  // Compose32::slot: writes the picture as well, not handled
         if (compose || (t[4] == 1 && !merge) || (k.arg<int>(8) >> 8)) return k;
         k.kind = t[4] == 3 ? LIFT : t[4] == 2 ? POOL : t[4] == 1 ? HEAD : merge ? MERGE : PLAIN;
+        k.skip16 = k.args[7].size() >= 32 && *reinterpret_cast<void* const*>(k.args[7].data() + 24) != nullptr;   // Merge32::narrow
+        k.out16 = t[4] == 4;
         k.width = k.arg<int>(3);
         k.height = k.arg<int>(4);
         k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
-    } else if (key == "onepass32_h" && t.size() == 5 && t[0] == 4 && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
+    } else if (key == "onepass32_h" && t.size() == 5 && (t[0] == 4 || t[0] == 8) && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
         // V2. MODE is the second template argument. With EDGE the head kernel composes too (Compose32::slot is set): HEAD and
         // COMPOSE in one, as last32_e4; the lift kernel only reads the frame slot's constants.
         const bool merge = k.arg<void*>(7) != nullptr;   // Merge32::low
@@ -155,6 +285,21 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.height = k.arg<int>(4);
         k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
         k.composes = k.kind == HEAD && t[4] != 0;
+    } else if (key == "narrow16_h" && t.size() == 4 && t[0] == 4 && shaped({{3, 8}, {4, 4}, {5, 4}, {6, 4}, {8, 4}}, 10) && !k.arg<int>(8)) {
+        // r5/h32: V2's blocks in 16 channels (WARPS, HT, MODE, PLACE). MODE 1 is HEAD and COMPOSE in one; their rows are those of onepass32_h.
+        k.kind = t[2] == 3 ? LIFT : t[2] == 2 ? POOL : t[2] == 1 ? HEAD : PLAIN;
+        k.width = k.arg<int>(4);
+        k.height = k.arg<int>(5);
+        k.row_at = 8; k.band_at = 6; k.packed = false;
+        k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(6));
+        k.composes = k.kind == HEAD;
+    } else if (key == "enc16_h" && t.size() == 1 && t[0] == 4 && shaped({{2, 8}, {3, 4}, {4, 4}, {5, 4}, {7, 4}}, 8) && !k.arg<int>(7)) {
+        k.kind = POOL;   // r5/h32: encoder.0.0, encoder.0.1 and the pooling in one: two rows of its input above and below
+        k.width = k.arg<int>(3);
+        k.height = k.arg<int>(4);
+        k.row_at = 7; k.band_at = 5; k.packed = false;
+        k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
+        k.reach = 2;
     } else if (key == "first32_e4" && shaped({{3, 4}, {4, 4}, {5, 4}, {6, 4}}, 9) && !k.arg<int>(5)) {
         k.kind = LIFT;
         k.width = k.arg<int>(3);
@@ -167,8 +312,30 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.height = k.arg<int>(3);
         k.row_at = 4; k.band_at = 5; k.packed = false;
         k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
-    } else if (key == "duo32_e4" && t.size() >= 3 && (t[2] == 1 || t[2] == 2) &&
-               shaped({{0, 8}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {7, 4}, {10, 8}, {12, 4}}, 13) && !k.arg<int>(12)) {
+    } else if (key == "narrow16_e4" && t.size() == 3 && (t[2] == 0 || t[2] == 2 || t[2] == 3 || t[2] == 5) &&
+               shaped({{4, 4}, {5, 4}, {6, 4}, {8, 4}}, 9) && !k.arg<int>(8)) {
+        k.kind = t[2] == 3 ? LIFT : t[2] == 2 ? POOL : t[2] == 5 ? HEAD : PLAIN;
+        k.width = k.arg<int>(4);
+        k.height = k.arg<int>(5);
+        k.row_at = 8; k.band_at = 6; k.packed = false;
+        k.tall = k.arg<int>(6);
+        k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(6));
+    } else if (key == "last16_e4" && shaped({{2, 4}, {3, 4}, {4, 4}, {5, 4}}, 9) && !k.arg<int>(4)) {
+        k.kind = HEAD;
+        k.width = k.arg<int>(2);
+        k.height = k.arg<int>(3);
+        k.row_at = 4; k.band_at = 5; k.packed = false;
+        k.tall = k.arg<int>(5);
+        k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
+    } else if (key == "enc16_e4" && shaped({{0, 8}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {7, 4}, {10, 8}, {12, 4}}, 13) && !k.arg<int>(12)) {   // r5/narrow
+        k.kind = POOL;
+        k.width = k.arg<int>(3);
+        k.height = k.arg<int>(4);
+        k.rows = k.arg<int>(5);
+        k.reach = 2;
+        k.parts = true;
+    } else if (key == "duo32_e4" && t.size() >= 3 && t[2] >= 1 && t[2] <= 3 &&
+               shaped({{0, 8}, {3, 4}, {4, 4}, {5, 4}, {6, 4}, {7, 4}, {10, 8}, {12, 4}}, 14) && !k.arg<int>(12)) {
         k.kind = t[2] == 1 ? POOL : MERGE;
         k.width = k.arg<int>(3);
         k.height = k.arg<int>(4);
@@ -182,8 +349,8 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.in = t[5];
         k.width = k.arg<Grid>(1).width;
         k.height = k.rows = k.arg<Grid>(1).height;
-    } else if (key == "window_pair16" && t.size() == 9 && shaped({{1, sizeof(Grid)}, {4, 40}, {6, 8}}, 7) && k.params.gridDimY == 1) {
-        // V2: C, WARPS, R, RQ, RF, HC, IN, LOC, TAIL. Pair16Head: input, down, gain, expand (pointers), stop, pooled.
+    } else if ((key == "window_pair16" || key == "window_duo16a" || key == "window_duo16b") && t.size() == 10 && t[9] > 0 && shaped({{1, sizeof(Grid)}, {4, 40}, {6, 8}, {7, 4}}, 8) && k.params.gridDimY == 1) {
+        // V2: C, WARPS, R, RQ, RF, HC, IN, LOC, TAIL, NW. Pair16Head: input, down, gain, expand (pointers), stop, pooled.
         const int in = t[6], pooled = *reinterpret_cast<const int*>(k.args[4].data() + 36);
         if (!t[8] || (in != 1 && in != 3 && in != 5)) return k;
         k.kind = PAIR;
@@ -192,6 +359,7 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.width = k.arg<Grid>(1).width;
         k.height = k.rows = k.arg<Grid>(1).height;
         k.head_at = 4; k.tail_at = 5; k.scratch_at = 6;
+        k.windows_at = 7; k.per_cta = t[9];
         k.value_unit = 2;
         k.slot = static_cast<size_t>(t[7] == 0 ? 0 : t[7] == 1 ? 1 : 2) * 128 * t[0];   // pair16_scratch<C, LOC> uint4
     } else if (key == "window_front16" && t.size() == 3 && shaped({{1, sizeof(Grid)}, {4, 40}, {5, 8}, {6, 4}}, 7) && k.params.gridDimY == 1) {
@@ -272,6 +440,7 @@ inline std::vector<Kernel> read_chain(CUgraph graph, const std::vector<Signature
         auto it = next.find(at);
         at = it == next.end() ? nullptr : it->second;
     }
+    size_tokens(chain);
     return chain.size() == raw.size() ? chain : std::vector<Kernel>{};
 }
 
@@ -279,25 +448,35 @@ inline std::vector<Kernel> read_chain(CUgraph graph, const std::vector<Signature
 inline bool related(const Kernel& k, const Kernel& before) {
     switch (k.kind) {
         case LIFT: return before.kind == FEATURES;
-        case PLAIN: return before.kind == LIFT || before.kind == PLAIN || before.kind == MERGE;
+        // The decoder's second block writes where the skip of the first lies. Band by band that is safe while both have rows of the
+        // same length; 32-channel rows over a 16-channel skip would run ahead of the bands that still read it.
+        case PLAIN: return before.kind == LIFT || before.kind == PLAIN || (before.kind == MERGE && (!before.skip16 || k.out16));
         case POOL: return before.kind == LIFT || before.kind == PLAIN;
         case MERGE: return before.kind == DEPTHWISE && before.up && before.channels == 64;
         case HEAD: return before.kind == PLAIN || before.kind == MERGE;
         case PAIR: case FRONT:
-            if (k.in == 4) return before.kind == POOL && before.height == 2 * k.height;
+            if (k.in == 4 || k.in == 5) return before.kind == POOL && before.height == 2 * k.height;   // r5/narrow: 5
+            if (before.kind == TOKENS) return k.in == 3 && before.up && before.channels == 2 * k.channels && 2 * before.height == k.height;
             if (before.kind != DEPTHWISE) return false;
             return k.in == 1 ? !before.up && 2 * before.channels == k.channels && before.height == 2 * k.height
                              : k.in == 3 && before.up && before.channels == 2 * k.channels && 2 * before.height == k.height;
         case BACK: return before.kind == FRONT && before.channels == k.channels && before.height == k.height;
         case DEPTHWISE: return (before.kind == PAIR || before.kind == BACK) && before.channels == k.channels && before.height == k.height;
         case COMPOSE: return before.kind == HEAD;
+        case TOKENS:
+            if (before.kind != TOKENS && before.kind != DEPTHWISE) return false;
+            if (k.scale == -1) return before.up && before.channels == 2 * k.channels && 2 * before.height == k.height;
+            return !before.up && (k.scale == 1 ? 2 * before.channels == k.channels && before.height == 2 * k.height
+                                               : before.channels == k.channels && before.height == k.height);
         default: return false;
     }
 }
 
-// Rows of the field of `before` that must exist before rows [.., r1) of `k` can be computed.
+// Rows of the field of `before` that must exist before rows [.., r1) of `k` can be computed. Both in the kernels' own grain.
 inline int need(const Kernel& k, const Kernel& before, int r1) {
+    if (k.kind == TOKENS && before.kind == TOKENS && !k.align) return std::min(r1, before.span());   // token for token
     int rows = before.rows;
+    r1 = (r1 + k.grain - 1) / k.grain;
     switch (k.kind) {
         case LIFT: rows = r1 + 1; break;                                                // the convolution's halo
         case PLAIN: case POOL: rows = (r1 + k.reach + k.spare) * (before.height / k.height); break;   // 2 behind `first`: its pooled field
@@ -306,17 +485,23 @@ inline int need(const Kernel& k, const Kernel& before, int r1) {
         case BACK: rows = r1; break;                                                    // the same rows of windows
         case DEPTHWISE: rows = r1 + 2; break;                                           // a band may end inside a row
         case COMPOSE: rows = r1 + 1; break;                                             // the same
+        case TOKENS: rows = k.scale == 1 ? 2 * r1 : k.scale == -1 ? r1 / 2 + 1 : r1 + k.halo; break;
         default: break;
     }
-    return std::min(rows, before.rows);
+    return std::min(rows, before.rows) * before.grain;
 }
 // First row of the field of `before` that rows [r0, ..) of `k` read, or one in front of it.
 inline int first_needed(const Kernel& k, const Kernel& before, int r0) {
+    if (k.kind == TOKENS && before.kind == TOKENS && !k.align) return r0;
+    const int g = before.grain;
+    r0 /= k.grain;
     switch (k.kind) {
         case PLAIN: case POOL: return std::max(0, (r0 - k.reach) * (before.height / k.height));
+        case LIFT: return std::max(0, std::min(r0 - 2, before.rows < k.height ? 2 * (before.rows - 1) - k.height : r0 - 2));   // r5/h32: behind warp_h, rows below the picture are read mirrored
         case MERGE: case HEAD: return std::max(0, (r0 - 2) / 2 - 1);
-        case PAIR: case FRONT: return std::max(0, k.in == 3 ? r0 / 2 - 1 : 2 * r0);
+        case PAIR: case FRONT: return g * std::max(0, k.in == 3 ? r0 / 2 - 1 : 2 * r0);
         case BACK: return r0;
+        case TOKENS: return g * std::max(0, k.scale == 1 ? 2 * r0 : k.scale == -1 ? r0 / 2 - 1 : r0 - k.halo);
         default: return std::max(0, r0 - 2);
     }
 }
@@ -329,6 +514,28 @@ inline int first_needed(const Kernel& k, const Kernel& before, int r0) {
 // starts on 512 bytes (CU_DEVICE_ATTRIBUTE_TEXTURE_ALIGNMENT; on a card that wants more the graph falls back to the chain).
 // `scratch_bytes` (FP16 path): the private tiles of window_pair16's windows are in one buffer, found by the window's index.
 // Each level's kernel gets its own stretch of it; the two sides of the global stage, which never run together, start over.
+// r5/v1: the padding below the picture. Rows of a decoder level that nothing behind reads are not launched: from the picture back
+// to the global stage, a kernel keeps the rows that need() asks of it. A window needs all of its input, a depthwise kernel only
+// that of the rows that are read. At 1080p one of the 36 rows of windows at 64 channels goes. No kernel in front of the global
+// stage loses a row: that stage reads them all.
+inline bool related(const Kernel& k, const Kernel& before);
+inline int need(const Kernel& k, const Kernel& before, int r1);
+inline void trim(std::vector<Kernel>& chain) {
+    int asked = chain.empty() ? 0 : chain.back().rows;
+    for (size_t i = chain.size(); i-- > 1; ) {
+        Kernel& before = chain[i - 1];
+        if (chain[i].kind == OTHER || before.kind == OTHER || before.kind == FEATURES || !related(chain[i], before)) return;
+        asked = need(chain[i], before, asked);
+        if (before.kind == PAIR || before.kind == FRONT || before.kind == BACK) {
+            const int top = before.arg<Grid>(1).top;
+            asked = before.rows = std::min(before.rows, (asked + top + 7) / 8 * 8 - top);
+        } else if (before.kind == DEPTHWISE) {
+            const int unit = before.block ? before.block : 1;
+            before.rows = std::min(before.rows, (asked + unit - 1) / unit * unit);
+        } else asked = before.span();   // launched whole; r5/integ: in its own units (TOKENS)
+    }
+}
+
 using MakeTexture = std::function<CUtexObject(const void*, size_t)>;
 inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_bytes, const MakeTexture& texture, size_t scratch_bytes = 0) {
     size_t scratch_at = 0;
@@ -336,7 +543,7 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
         if (k.kind == OTHER) scratch_at = 0;
         if (k.kind != PAIR || !k.slot) continue;
         const Grid& g = k.arg<Grid>(1);
-        const size_t bytes = static_cast<size_t>(g.columns) * ((g.height + g.top + 7) / 8) * k.slot;
+        const size_t bytes = static_cast<size_t>((g.columns + k.per_cta - 1) / k.per_cta * k.per_cta) * ((g.height + g.top + 7) / 8) * k.slot;
         if (scratch_at + bytes > scratch_bytes) throw std::runtime_error("graph bands: the windows' scratch buffer does not hold every level");
         k.arg<unsigned char*>(k.scratch_at) += scratch_at;
         scratch_at += bytes;
@@ -345,12 +552,45 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
     // NR_ONEPASS_MERGE=0, level_e4 behind dw_g with NR_LEVEL=4), the writer keeps its place and is launched whole.
     for (size_t i = 0; i < chain.size(); ++i) {
         const Kernel* reader = i + 1 < chain.size() ? &chain[i + 1] : nullptr;
-        if (chain[i].kind == DEPTHWISE && chain[i].up && !(reader && (reader->kind == MERGE || ((reader->kind == PAIR || reader->kind == FRONT) && reader->in == 3)))) chain[i].kind = OTHER;
+        if (chain[i].kind == DEPTHWISE && chain[i].up && !(reader && (reader->kind == MERGE || (reader->kind == TOKENS && reader->scale == -1) || ((reader->kind == PAIR || reader->kind == FRONT) && reader->in == 3)))) chain[i].kind = OTHER;
     }
-    size_t value_at = 0, up_at = 0, shift = 0;
+    size_t value_at = 0, up_at = 0, shift = 0, merged_at = 0, pooled_at = 0;
     bool moved = false;   // the kernel in front writes the up field `shift` bytes into the buffer
     for (size_t i = 0; i + 1 < chain.size(); ++i) {
         Kernel &p = chain[i], &d = chain[i + 1];
+        if (p.kind == TOKENS) {   // r5/hmid
+            // The merge writes a field (pool_) that the block behind it reads: a region for each level, as for the up field.
+            if (p.scale == -1) {
+                const size_t bytes = static_cast<size_t>(p.width) * p.height * p.channels * 2;
+                if (moved) p.arg<unsigned char*>(0) += shift;
+                else up_at = std::max(up_at, bytes / 4);
+                unsigned char* const field = p.arg<unsigned char*>(4);
+                for (size_t j = i; merged_at && j < chain.size() && chain[j].kind == TOKENS && chain[j].height == p.height; ++j) {
+                    for (size_t a = 0; a < chain[j].args.size(); ++a) if (chain[j].args[a].size() == 8 && chain[j].arg<unsigned char*>(a) == field) chain[j].arg<unsigned char*>(a) += merged_at;
+                }
+                merged_at += (bytes + 511) / 512 * 512;
+            }
+            // The 2x2 average in front of the down linear goes to the same buffer, behind the pooled field that the last 32-channel
+            // block left there for the 64-channel level: that level's lower bands may still read it, and nothing orders them.
+            if (p.scale == 1 && p.count == 2 && d.kind == TOKENS && d.arg<unsigned char*>(0) == p.arg<unsigned char*>(1)) {
+                if (!pooled_at) for (size_t j = 0; j < i; ++j) if (chain[j].kind == PAIR && chain[j].in == 4) pooled_at = static_cast<size_t>(chain[j].width) * chain[j].height * chain[j].channels;
+                pooled_at = (pooled_at + 511) / 512 * 512;
+                unsigned char* const field = p.arg<unsigned char*>(1);
+                p.arg<unsigned char*>(1) += pooled_at;
+                for (size_t j = i + 1; j < chain.size() && j <= i + 2 && chain[j].kind == TOKENS; ++j) if (chain[j].arg<unsigned char*>(0) == field) chain[j].arg<unsigned char*>(0) += pooled_at;   // the down linear, and the expand with NR_PTX_FOLD
+                pooled_at += static_cast<size_t>(p.width) * p.height * p.channels;
+            }
+            moved = false;
+            const bool reads = (d.kind == TOKENS && d.scale == -1) || ((d.kind == PAIR || d.kind == FRONT) && d.in == 3);
+            if (p.up && reads) {
+                up_at = (up_at + 511) / 512 * 512;
+                shift = up_at;
+                p.arg<unsigned char*>(2) += shift;
+                up_at += static_cast<size_t>(p.width) * p.height * p.channels;
+                moved = true;
+            } else if (p.up) p.kind = OTHER;   // a reader that is not re-pointed: the writer keeps its place and is launched whole
+            continue;
+        }
         const bool gathers = p.kind == PAIR || p.kind == FRONT;   // reads the up field as PairHead::input
         // A reader whose field was not moved reads from the buffer's start: the first of the decoder, and one behind an up
         // linear that is not registered here (a level on nr-dropin's kernels, NR_PTX=8 or 16). What is written after it starts
@@ -378,8 +618,12 @@ inline void separate(std::vector<Kernel>& chain, size_t value_bytes, size_t up_b
             up_at += static_cast<size_t>(d.width) * d.height * d.channels;
         }
     }
-    if (value_at > value_bytes || up_at > up_bytes) throw std::runtime_error("graph bands: the regions of the levels do not fit their buffer");
+    if (value_at > value_bytes || up_at > up_bytes || merged_at > up_bytes || pooled_at > up_bytes) throw std::runtime_error("graph bands: the regions of the levels do not fit their buffer");
+    trim(chain);
 }
+
+// Windows of a row of windows, in the scratch: whole CTAs, so that a band's last CTA has its slot in front of the next band.
+inline int slots_across(const Kernel& k) { return (k.arg<Grid>(1).columns + k.per_cta - 1) / k.per_cta * k.per_cta; }
 
 struct Options {
     int bands = 6;             // per kernel. Measured at 720p to 4K on the RTX 5060: 4 to 8 are within 0.05 ms, 2 and 3 slower
@@ -391,6 +635,7 @@ struct Options {
     int duo_bands = 0;         // duo32_e4: bands of its own number (0: as the others; 1: whole)
     int duo_share = 100;       // its CTAs per row, percent of the captured launch's
     int duo_skew = 0;          // 1: a band with at least a CTA per SM keeps the unequal shares of the captured launch
+    int token_bands = 0;       // bands of nr-dropin's kernels (0: as the others; 1: whole)
     std::vector<int> down, up;    // for tuning tools: bands at full and half resolution and at 64 to 512 channels, and back up
 };
 
@@ -398,13 +643,21 @@ struct Band { int r0 = 0, r1 = 0, first = 0, count = 0, height = 0, round = 0; }
 
 // The band of `k` that starts where `from` ended and finishes at row `limit` or in front of it; the last one runs to the end.
 inline Band cut(const Kernel& k, const Band& from, int limit, bool last, const Options& o) {
-    const int band_rows = o.band_rows;
+    const int band_rows = k.tall ? k.tall : o.band_rows;
     Band b;
     b.r0 = b.r1 = from.r1;
-    if (last) limit = k.rows;
+    if (last) limit = k.span();
+    if (k.kind == TOKENS) {
+        const int step = k.align ? k.align * k.grain : k.tile, end = last ? k.span() : std::min(k.span(), limit / step * step);
+        if (end <= b.r0) return b;
+        b.first = b.r0;
+        b.count = b.height = end - b.r0;
+        b.r1 = end;
+        return b;
+    }
     if (k.kind == PAIR || k.kind == FRONT || k.kind == BACK) {
         const Grid& g = k.arg<Grid>(1);
-        const int rows = (g.height + g.top + 7) / 8, end = last ? rows : std::min(rows, (limit + g.top) / 8);
+        const int rows = (k.rows + g.top + 7) / 8, end = last ? rows : std::min(rows, (limit + g.top) / 8);
         b.first = from.first + from.count;
         b.count = std::max(0, end - b.first);
         if (b.count) b.r1 = std::min(k.rows, 8 * end - g.top);
@@ -450,9 +703,11 @@ inline int row_ctas(const Kernel& k, int windows) {
     const long long tiles = 4ll * windows, all = k.arg<int>(k.tiles_at);
     return static_cast<int>(std::min(tiles, std::max((tiles + 3) / 4, (tiles * k.params.gridDimX + all - 1) / all)));
 }
+inline int token_grid(const Kernel& k, int tokens) { return static_cast<int>(((k.align ? tokens / k.grain : tokens) * k.units + k.tile - 1) / k.tile); }
 inline int ctas(const Kernel& k, const Band& b) {
+    if (k.kind == TOKENS) return token_grid(k, b.count) * static_cast<int>(k.along_y ? k.params.gridDimX : k.params.gridDimY) * static_cast<int>(k.params.gridDimZ);
     if (k.kind == FRONT || k.kind == BACK) return row_ctas(k, b.count * k.arg<Grid>(1).columns);
-    return k.kind == PAIR ? b.count * k.arg<Grid>(1).columns : k.block ? b.count * k.across : k.cell || k.parts ? b.count : b.count * static_cast<int>(k.params.gridDimX);
+    return k.kind == PAIR ? (b.count * k.arg<Grid>(1).columns + k.per_cta - 1) / k.per_cta : k.block ? b.count * k.across : k.cell || k.parts ? b.count : b.count * static_cast<int>(k.params.gridDimX);
 }
 
 // Bands asked for kernel i.
@@ -460,15 +715,16 @@ inline int wanted(const std::vector<Kernel>& chain, size_t i, const Options& o) 
     const Kernel& k = chain[i];
     if (k.kind == FEATURES && o.features_whole) return 1;
     if (k.parts && o.duo_bands) return o.duo_bands;
+    if (k.kind == TOKENS && o.token_bands) return o.token_bands;
     const bool up = std::any_of(chain.begin(), chain.begin() + i, [](const Kernel& b) { return b.kind == OTHER; });
     const std::vector<int>& table = up ? o.up : o.down;
     if (table.size() != 6) return std::max(1, o.bands);
-    const int depth = k.kind == PAIR || k.kind == DEPTHWISE || k.kind == FRONT || k.kind == BACK ? (k.channels == 64 ? 2 : k.channels == 128 ? 3 : k.channels == 256 ? 4 : 5)
+    const int depth = k.kind == PAIR || k.kind == DEPTHWISE || k.kind == FRONT || k.kind == BACK || k.kind == TOKENS ? (k.channels == 64 ? 2 : k.channels == 128 ? 3 : k.channels == 256 ? 4 : 5)
                       : k.kind == PLAIN || k.kind == POOL || k.kind == MERGE ? 1 : 0;
     return std::max(1, table[up ? 5 - depth : depth]);
 }
 
-struct Record { int kernel; unsigned grid; std::vector<std::vector<unsigned char>> args; std::vector<int> after; };   // verify.cpp
+struct Record { int kernel; unsigned grid, gx, gy; std::vector<std::vector<unsigned char>> args; std::vector<int> after; };   // verify.cpp
 struct Plan { std::vector<std::vector<Band>> bands; std::vector<Record> records; };   // bands: empty for a kernel that stays whole
 
 // The bands of every kernel. A band should end where bands of the kernel in front end, less the rows it needs beyond, or it
@@ -483,16 +739,16 @@ inline Plan plan(const std::vector<Kernel>& chain, const Options& o) {
         const int want = wanted(chain, i, o);
         std::vector<int> ends;   // row limits of the bands but the last
         if (i == 0 || !related(k, chain[i - 1]) || p.bands[i - 1].size() < 2) {
-            for (int s = 1; s < want; ++s) ends.push_back(static_cast<int>(k.rows * (o.first_end + (1 - o.first_end) * (s - 1) / (want - 1))));
+            for (int s = 1; s < want; ++s) ends.push_back(static_cast<int>(k.span() * (o.first_end + (1 - o.first_end) * (s - 1) / (want - 1))));
         } else {
             for (const Band& b : p.bands[i - 1]) {
-                if (b.r1 >= chain[i - 1].rows) continue;
-                int limit = k.rows;
+                if (b.r1 >= chain[i - 1].span()) continue;
+                int limit = k.span();
                 while (limit > 0 && need(k, chain[i - 1], limit) > b.r1) --limit;
-                if (limit > 0 && limit < k.rows) ends.push_back(limit);
+                if (limit > 0 && limit < k.span()) ends.push_back(limit);
             }
             auto from = [&](size_t e) { return e ? ends[e - 1] : 0; };
-            auto to = [&](size_t e) { return e < ends.size() ? ends[e] : k.rows; };
+            auto to = [&](size_t e) { return e < ends.size() ? ends[e] : k.span(); };
             while (static_cast<int>(ends.size()) > want - 1) {   // drop the end whose neighbours are closest
                 size_t drop = 0;
                 for (size_t e = 1; e < ends.size(); ++e) if (to(e + 1) - from(e) < to(drop + 1) - from(drop)) drop = e;
@@ -507,7 +763,7 @@ inline Plan plan(const std::vector<Kernel>& chain, const Options& o) {
         Band before;
         for (size_t s = 0; s <= ends.size(); ++s) {
             const bool last = s == ends.size();
-            const Band b = cut(k, before, last ? k.rows : ends[s], last, o);
+            const Band b = cut(k, before, last ? k.span() : ends[s], last, o);
             if (!b.count || (!last && ctas(k, b) < o.least)) continue;
             p.bands[i].push_back(b);
             before = b;
@@ -520,11 +776,17 @@ inline Plan plan(const std::vector<Kernel>& chain, const Options& o) {
 struct Launch { CUDA_KERNEL_NODE_PARAMS params; std::vector<std::vector<unsigned char>> args; std::vector<void*> list; };
 inline std::unique_ptr<Launch> launch_of(const Kernel& kernel, const Band& b) {
     Kernel k = kernel;
-    if (k.kind == PAIR || k.kind == FRONT || k.kind == BACK) {
+    if (k.kind == TOKENS) {
+        for (const auto& m : k.moves) k.arg<unsigned char*>(m.arg) += b.first * m.bytes;
+        if (k.rows_at >= 0) { k.arg<int>(k.rows_at) = b.r0 / k.grain; k.arg<int>(k.rows_at + 1) = b.r1 / k.grain; }
+        else k.arg<int>(k.count_at) = (k.align ? b.count / k.grain : b.count) * k.count;
+        (k.along_y ? k.params.gridDimY : k.params.gridDimX) = token_grid(k, b.count);
+    } else if (k.kind == PAIR || k.kind == FRONT || k.kind == BACK) {
         const int windows = b.count * k.arg<Grid>(1).columns;
-        k.params.gridDimX = k.tiles_at < 0 ? windows : row_ctas(kernel, windows);
+        k.params.gridDimX = k.tiles_at < 0 ? (windows + k.per_cta - 1) / k.per_cta : row_ctas(kernel, windows);
+        if (k.windows_at >= 0) k.arg<int>(k.windows_at) = windows;
         if (k.tiles_at >= 0) k.arg<int>(k.tiles_at) = 4 * windows;
-        if (k.slot) k.arg<unsigned char*>(k.scratch_at) += static_cast<size_t>(b.first) * k.arg<Grid>(1).columns * k.slot;
+        if (k.slot) k.arg<unsigned char*>(k.scratch_at) += static_cast<size_t>(b.first) * slots_across(k) * k.slot;
         k.arg<Grid>(1).top -= 8 * b.first;
     } else if (k.block) {
         k.params.gridDimX = b.count * k.across;
@@ -566,9 +828,9 @@ inline CUgraphExec build(const std::vector<Kernel>& chain, Plan& p) {
             const bool all = i == 0 || !related(k, chain[i - 1]);
             now.clear();
             auto add = [&](const CUDA_KERNEL_NODE_PARAMS& params, const Band& b) {
-                const int rows = i ? chain[i - 1].rows : 0, lo = all ? 0 : first_needed(k, chain[i - 1], b.r0), hi = all ? rows : need(k, chain[i - 1], b.r1);
+                const int rows = i ? chain[i - 1].span() : 0, lo = all ? 0 : first_needed(k, chain[i - 1], b.r0), hi = all ? rows : need(k, chain[i - 1], b.r1);
                 std::vector<CUgraphNode> after;
-                Record record{static_cast<int>(i), params.gridDimX * params.gridDimY, {}, {}};
+                Record record{static_cast<int>(i), static_cast<unsigned>(params.gridDimX * params.gridDimY * params.gridDimZ), static_cast<unsigned>(params.gridDimX), static_cast<unsigned>(params.gridDimY), {}, {}};
                 for (const Made& m : before) {
                     if (!all && !(m.r1 > lo && m.r0 < hi) && !(hi >= rows && m.r1 >= rows)) continue;
                     after.push_back(m.node);
@@ -589,6 +851,7 @@ inline CUgraphExec build(const std::vector<Kernel>& chain, Plan& p) {
             }
             before = now;
         }
+        nrpace::step();   // r5/selftune
         ok(cuGraphInstantiate(&exec, g, 0), "instantiate");
     } catch (...) {
         cuGraphDestroy(g);
@@ -599,7 +862,7 @@ inline CUgraphExec build(const std::vector<Kernel>& chain, Plan& p) {
 }
 
 inline std::string describe(const std::vector<Kernel>& chain, const Plan& p) {
-    static const char* names[] = {"other", "features", "lift", "pool", "plain", "merge", "head", "pair", "depthwise", "compose", "front", "back"};
+    static const char* names[] = {"other", "features", "lift", "pool", "plain", "merge", "head", "pair", "depthwise", "compose", "front", "back", "tokens"};
     std::string text;
     char line[160];
     for (size_t i = 0; i < chain.size(); ++i) {

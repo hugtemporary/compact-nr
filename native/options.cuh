@@ -7,6 +7,7 @@ struct Choice {
     bool half = false;    // half resolution (what NR_RESOLUTION=half asks for)
     int rung = 0;         // its place in the chain
     bool hooks = false;   // the forced failures of NR_FAIL_AT apply to it (engines made by the chain only)
+    const char* plan = nullptr;   // a plan as text in place of the file (nr_create_ex); read once, at the start of creation
 };
 
 // NR_FAIL_AT=<step>[:<n>][,<step>[:<n>]...]: forced failures, to test the fallback chain (NR_FALLBACK). Steps of creation, where n is the

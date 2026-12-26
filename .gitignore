@@ -68,6 +68,7 @@ logs/
 tools/gpu.lock/
 swarm/
 tools/gpu.queue/
+tools/gpu.checks/
 
 # The loader's build output, its test runs and what it writes beside itself
 loader/out/

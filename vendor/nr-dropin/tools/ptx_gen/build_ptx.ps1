@@ -128,6 +128,7 @@ $kernels = @(
     @{ Name = "down_row_c64_f16_k16_ptx"; Script = "row_f16.py"; Args = @("--variant", "down", "--channels", "64", "--target", "sm_80"); Arch = "sm_80"; Threads = 128; AllowK16 = $true },
     @{ Name = "down_row_c128_f16_k16_ptx"; Script = "row_f16.py"; Args = @("--variant", "down", "--channels", "128", "--target", "sm_80"); Arch = "sm_80"; Threads = 128; AllowK16 = $true },
     @{ Name = "ffn_expmid_f16_k16_ptx"; Script = "v2_f16.py"; Args = @("--variant", "expmid", "--k-step", "16", "--target", "sm_80"); Arch = "sm_80"; Threads = 256; AllowK16 = $true },
+    @{ Name = "ffn_expmid_fold_f16_k16_ptx"; Script = "v2_f16.py"; Args = @("--variant", "expmid_fold", "--k-step", "16", "--target", "sm_80"); Arch = "sm_80"; Threads = 256; AllowK16 = $true },
     @{ Name = "gemm_wide_f16_144x128_ptx"; Script = "wide_gemm.py"; Args = @("--prec", "f16", "--bm", "144", "--bn", "128", "--wide-stage", "--target", "sm_80"); Arch = "sm_80"; Threads = 384; AllowK16 = $true; MaxSpill = 16 },
     @{ Name = "ffn_c32_std_f16_k8_ptx"; Script = "v2_f16.py"; Args = @("--variant", "std", "--k-step", "8", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_c32_lift_f16_k8_ptx"; Script = "v2_f16.py"; Args = @("--variant", "lift", "--k-step", "8", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
@@ -137,6 +138,7 @@ $kernels = @(
     @{ Name = "dwblk_c32_avg_f16_k8_ptx"; Script = "dwconv_c32_f16.py"; Args = @("--mode", "avg", "--k-step", "8", "--accum", "f16", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "dwblk_c32_head_f16_k8_ptx"; Script = "dwconv_c32_f16.py"; Args = @("--mode", "head", "--k-step", "8", "--accum", "f16", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "dwconv3x3_f16x2_ptx"; Script = "v2_f16.py"; Args = @("--variant", "dw", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
+    @{ Name = "dwconv3x3_f16x2_rows_ptx"; Script = "v2_f16.py"; Args = @("--variant", "dw_rows", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "window_attn_f16_k16_f16acc_ptx"; Script = "win_attn_f16.py"; Args = @("--k-step", "16", "--accum", "f16", "--target", "sm_80"); Arch = "sm_80"; Threads = 128; AllowK16 = $true },
     @{ Name = "mlp_split_l4_f16_k16_f16acc_ptx"; Script = "v2_f16.py"; Args = @("--variant", "split_l4", "--k-step", "16", "--target", "sm_80"); Arch = "sm_80"; Threads = 256; AllowK16 = $true },
     @{ Name = "window_attn_f16_k8_f16acc_ptx"; Script = "win_attn_f16.py"; Args = @("--k-step", "8", "--accum", "f16", "--target", "sm_75"); Arch = "sm_75"; Threads = 128; AllowK16 = $false },
@@ -153,6 +155,7 @@ $kernels = @(
     @{ Name = "ffn_c32_lift_lr_f16_k8_ptx"; Script = "v2_lr.py"; Args = @("--variant", "lift"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_c32_up_lr_f16_k8_ptx"; Script = "v2_lr.py"; Args = @("--variant", "up"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "dwconv3x3_lr_f16x2_ptx"; Script = "v2_lr.py"; Args = @("--variant", "dw3x3"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
+    @{ Name = "dwconv3x3_lr_f16x2_rows_ptx"; Script = "v2_lr.py"; Args = @("--variant", "dw3x3_rows"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_c32_lift_folded_lr_f16_k8_ptx"; Script = "v2_lr.py"; Args = @("--variant", "lift_folded"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "gemm_frag_f16_k8_128x64_staged_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "plain", "--staged", "--max-regs", "64"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "gemm_frag_f16_k8_128x64_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "plain"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
@@ -163,6 +166,7 @@ $kernels = @(
     @{ Name = "gemm_frag_f16_k8_128x64_staged_part_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "part", "--staged", "--max-regs", "64"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "gemm_frag_f16_k8_128x64_part_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "part"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_expmid_frag_f16_k8_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "expmid", "--max-regs", "72"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
+    @{ Name = "ffn_expmid_frag_fold_f16_k8_ptx"; Script = "frag_gemm.py"; Args = @("--mode", "expmid_fold", "--max-regs", "72"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_row_c64_f16_k8_ptx"; Script = "row_f16.py"; Args = @("--variant", "ffn", "--channels", "64", "--follow", "none", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_row_c64_value_f16_k8_ptx"; Script = "row_f16.py"; Args = @("--variant", "ffn", "--channels", "64", "--follow", "value", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_row_c64_up_f16_k8_ptx"; Script = "row_f16.py"; Args = @("--variant", "ffn", "--channels", "64", "--follow", "none", "--up", "--target", "sm_75"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
@@ -178,6 +182,7 @@ $kernels = @(
     @{ Name = "gemm_i8_k16_ptx"; Script = "v2_i8.py"; Args = @("--variant", "gemm"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "ffn_expmid_i8_k16_ptx"; Script = "v2_i8.py"; Args = @("--variant", "expmid"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "mlp_split_l4_i8_k16_ptx"; Script = "v2_i8.py"; Args = @("--variant", "split_l4"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
+    @{ Name = "upsample_add_f16_rows_ptx"; Script = "resample_f16.py"; Args = @("--target", $TargetArch, "--rows"); Arch = "sm_75"; Threads = 256; AllowK16 = $false },
     @{ Name = "upsample_add_f16_ptx"; Script = "resample_f16.py"; Args = @("--target", $TargetArch); Arch = $TargetArch; Threads = 256; AllowK16 = $false }
 )
 

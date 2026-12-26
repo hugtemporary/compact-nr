@@ -499,7 +499,7 @@ class gpu_lock:
         import sys, time
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from gpu_lock import GpuLock   # the main working tree's lock, in order of arrival
-        self.lock = GpuLock().__enter__()
+        self.lock = GpuLock("check", need=5000).__enter__()   # its speed does not matter; PyTorch may take most of the card
         self.since = time.time()
         return self
 

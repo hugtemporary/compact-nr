@@ -295,8 +295,8 @@ __global__ void ffn_g(Byte* state, Byte* value, int rows, QW expand, QW grouped,
 // fragment-major) is applied to the block's output as well, FP16 [pixels][C / 2] into `low` (what up_linear_e4
 // writes): the level change is not a pass of its own. The result is staged in the convolution tile, which is
 // free by then. FM: `low` in fragment order (fragment_channel32, C = 64), as duo32.cuh reads it.
-template<int C, int R, int U, int TERMS, int UP = 0, bool FM = false>
-__global__ void dw_g(Byte* state, const Byte* value, int width, int height, const Half* taps, QW project, const Half* gain,
+template<int C, int R, int U, int TERMS, int UP, bool FM>
+__device__ __forceinline__ void dw_g_body(Byte* state, const Byte* value, int width, int height, const Half* taps, QW project, const Half* gain,
                      QW up, Half* low, int start) {   // start: index of the launch's first CTA in the field
 #if NR_HAS_E4
     constexpr int S = C / 32, G = C == 512 ? 8 : C / 32, T = S / G, WORDS = R * 4 * C;
@@ -411,6 +411,10 @@ __global__ void dw_g(Byte* state, const Byte* value, int width, int height, cons
     }
 #endif
 }
+// r5/tune-var: the kernel, and the instantiations with a register limit of their own in the sm_120 image (regs.cuh).
+template<int C, int R, int U, int TERMS, int UP = 0, bool FM = false>
+__global__ void dw_g(Byte* state, const Byte* value, int width, int height, const Half* taps, QW project, const Half* gain, QW up, Half* low, int start) { dw_g_body<C, R, U, TERMS, UP, FM>(state, value, width, height, taps, project, gain, up, low, start); }
+template<> __global__ NR_REGS(112) void dw_g<256, 4, 1, 1, 2, false>(Byte* state, const Byte* value, int width, int height, const Half* taps, QW project, const Half* gain, QW up, Half* low, int start) { dw_g_body<256, 4, 1, 1, 2, false>(state, value, width, height, taps, project, gain, up, low, start); }
 
 // Launch shapes measured on the RTX 5060 (swarm/mid/REPORT.md): row tiles per unit (R) and units per CTA (U).
 // Shared memory per CTA is 2 * U * R * 16 * C bytes and must stay under 48 KB.

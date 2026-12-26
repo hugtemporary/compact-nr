@@ -37,10 +37,16 @@ loads take the cache operator; `reload_residual=None|True|False`), `wide_gemm.py
 `glob_wide.py` (`warps`), `block_e4m3.py` (`row_pad`). With the defaults all 139
 kernels keep their text (`candidates.py --verify-defaults`). The files in this folder are not changed.
 
-Build and run them: `python tools/ptx/build.py` (139 kernels into `native/build/ptx/`, assembled with ptxas), then
+Build and run them: `python tools/ptx/build.py` (144 kernels into `native/build/ptx/`, assembled with ptxas), then
 `sh tools/gpu.sh python tools/ptx/check.py` (three of them started by the CUDA driver, against NumPy).
 
 ## Changes made here
 
-None: `tools/vendor_nr_dropin.py check` reports 35 vendored files, 0 changed, and this file as the one added here. A change to a vendored file is listed
+Five files of `tools/ptx_gen/` (round 5, track hmid): `v2_f16.py`, `v2_lr.py` and `resample_f16.py` can give the depthwise 3x3
+and the decoder merge two more parameters, the first and the last output row of a launch (`rows=True`), because this engine launches
+them in bands of rows; `v2_f16.py` and `frag_gemm.py` can give `ffn_expmid` a K of its own (`fold=True`: expand * down on the operand of the down linear);
+`build_ptx.ps1` lists the five kernels made that way (`dwconv3x3_f16x2_rows_ptx`,
+`dwconv3x3_lr_f16x2_rows_ptx`, `upsample_add_f16_rows_ptx`, `ffn_expmid_fold_f16_k16_ptx`,
+`ffn_expmid_frag_fold_f16_k8_ptx`: 144 kernels). Without the option every text is the one of before.
+`tools/vendor_nr_dropin.py check` reports 35 vendored files, these 5 changed, and this file as the one added here. A change to a vendored file is listed
 in this section, with its reason, in the commit that makes it.

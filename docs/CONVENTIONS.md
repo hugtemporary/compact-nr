@@ -30,11 +30,11 @@ A number without its conditions is not a measurement. Every timing states:
 - GPU, driver version, and backend (V1 or V2, NVIDIA or AMD);
 - resolution, and whether history was used;
 - what was timed (network only, or ingest + network + composite);
-- the statistic (minimum or median over N frames) after warm-up.
+- the statistic (minimum or median over N frames) after warm-up;
+- back to back or paced (`ab.py --fps 0,<n>`: paced only if the frame is shorter than 1/n s).
 
 Every timing gets a row in the ledger, `docs/measurements/README.md`, and its detail in a dated note beside it
-(AGENTS.md R9). Compare against the same statistic of the baseline, re-measured in the same session: the
-development laptop's timings drift with temperature.
+(AGENTS.md R9). Compare with the baseline re-measured in the same run.
 
 Image quality is reported as output MSE against the FP16 PyTorch model, with at least three example frames saved
 for the user to look at (QUANTIZATION §Q5).

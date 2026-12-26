@@ -68,12 +68,13 @@ inline const char* const embedded[] = {
     "gemm_f16_64x128x32_k16_f16acc_ptx",         // expand, value, the down and up linears
     "mlp_split_l4_f16_k16_f16acc_ptx",           // grouped expand + activation + mid
     "window_attn_f16_k16_f16acc_ptx",
-    "dwconv3x3_f16x2_ptx",
-    "upsample_add_f16_ptx",                      // decoder merge (both paths)
+    "dwconv3x3_f16x2_rows_ptx",                  // r5/hmid: with the first and the last row of the launch, for the bands of flow.cuh
+    "upsample_add_f16_ptx",                      // decoder merge (NR_PTX8)
+    "upsample_add_f16_rows_ptx",                 // the same with the first and the last row (both FP16 paths)
     // ptx_v2_k8: with the staged fragment-order products above.
     "mlp_split_l4_lr_f16_k8_ptx",
     "window_attn_f16_k8_f16acc_ptx",
-    "dwconv3x3_lr_f16x2_ptx",
+    "dwconv3x3_lr_f16x2_rows_ptx",
     // m2/p8: nr-dropin's FP8 path (ptx_v1: m16n8k32 E4M3, sm_89 and newer), the stages of NR_PTX8. Global blocks:
     "gemm_e4m3_64x128x64_o8_f16acc_ptx",         // the first block's expand + activation, from the FP16 state
     "gemm_wide_e4m3_192x128_silu_o8_ptx",        // expand + activation
@@ -93,6 +94,8 @@ inline const char* const embedded[] = {
     // m2/p16: the levels of 256, 128 and 64 channels (NR_PTX bits 8, 16, 32), as record_v2_net() and v2_block() run them.
     "ffn_expmid_f16_k16_ptx",                    // 256: expand + activation + grouped mid (ptx_v2)
     "ffn_expmid_frag_f16_k8_ptx",                // the same, weights in fragment order (ptx_v2_k8)
+    "ffn_expmid_fold_f16_k16_ptx",               // r5/hmid: the same on the operand of the down linear, with expand * down (NR_PTX_FOLD)
+    "ffn_expmid_frag_fold_f16_k8_ptx",
     "down_row_c128_f16_k16_ptx",                 // 2x2 average + down linear into 256 channels; weights in fragment order on both paths
     "down_row_c128_f16_k8_ptx",
     "gemm_lr_f16_k8_ptx",                        // the up linear into 32 channels on the m16n8k8 path
@@ -219,6 +222,14 @@ public:
 
     // The block size of a kernel: the attention kernels' query tile follows from it (16 queries a warp).
     unsigned threads(int handle) const { return kernels_.at(handle).source->threads; }
+
+    // r5/hmid: a launch of a kernel that may take the rows it computes as its last two parameters (the _rows kernels, which
+    // flow.cuh launches in bands): the whole field, 0 to `height`. A tuner's variant without them gets the arguments alone.
+    template<class... A> void launch_rows(int handle, cudaStream_t stream, unsigned gx, unsigned height, const A&... args) const {
+        const unsigned row0 = 0;
+        if (kernels_.at(handle).sizes.size() == sizeof...(A) + 2) launch(handle, stream, gx, 1, 1, args..., row0, height);
+        else launch(handle, stream, gx, 1, 1, args...);
+    }
 
     // One launch on `stream` with the kernel's block size and dynamic shared memory. The arguments are the kernel's
     // parameters in order, each a pointer or a 32-bit value.

@@ -8,8 +8,9 @@
 // IN: 0 the block's input is gathered from its own state; 1 it is the down linear of the 2x2 average of the finer
 // level's E4M3 state (C / 2 channels); 2 the same from the FP16 state of the 32-channel level (two-term operand,
 // as pool_down_e4<32, 2>); 4 the same from the 2x2 average itself, FP16 [height][width][32], which the 32-channel
-// kernel in front wrote (onepass32_e4 MODE 2): 9 MB read instead of 35 MB at 1080p. 3 the decoder merge (below).
-// The window must be unshifted for 1, 2 and 4 (encoder blocks are).
+// kernel in front wrote (onepass32_e4 MODE 2): 9 MB read instead of 35 MB at 1080p; 5 as 4, of the 16-channel state of
+// narrow16.cuh, FP16 [height][width][16]: its two terms are one k step. 3 the decoder merge (below).
+// The window must be unshifted for 1, 2, 4 and 5 (encoder blocks are).
 // TAIL: the DWConv block's feed-forward, residual and value projection run on the tile the CTA already holds,
 // before the scatter: its state pass (ffn_g) and one kernel are gone. dw_g then reads the value field as before.
 
@@ -122,8 +123,8 @@ __device__ __forceinline__ unsigned pool_codes(unsigned a, unsigned b, unsigned 
 // RQ: row tiles per QKV job (R for the other units). The QKV phase has 3 * HC * 4 / RQ jobs: they should divide
 // evenly among the warps, or the phase waits for the warps that got one job more.
 // DT: E4M3 terms of the down linear's weights (IN 1, 2). With one term, `head.second` is not read.
-template<int C, int WARPS, int R, int RQ, int HC, int IN, bool TAIL, int DT = 2, int RF = R>
-__global__ void window_pair_e4(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract,
+template<int C, int WARPS, int R, int RQ, int HC, int IN, bool TAIL, int DT, int RF>
+__device__ __forceinline__ void window_pair_e4_body(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract,
                                const Half* ffn_gain, QW qkv, const Half* temperature, const Half* wbias,
                                QW project, const Half* gain, PairHead head, PairTail tail) {
 #if NR_HAS_E4
@@ -191,9 +192,38 @@ __global__ void window_pair_e4(Byte* state, Windows geometry, QW expand, QW grou
         __syncthreads();
     } else {
         // Pooled operand of the down linear into T, fragment order.
-        constexpr int K = IN == 2 || IN == 4 ? 64 : C / 2;
+        // IN 5: one k step of operand, applied twice: to the first E4M3 term of the weights and to what it leaves (a unit is
+        // read two k steps at a time), so DT is 1 there.
+        constexpr int K = IN == 2 || IN == 4 || IN == 5 ? 64 : C / 2;
         const size_t below = static_cast<size_t>(2 * geometry.width) * (C / 2) * (IN == 2 ? 2 : 1);   // bytes per finer row
-        if constexpr (IN == 2 || IN == 4) {
+        if constexpr (IN == 5) {
+            const __half2 sixteen = __float2half2_rn(16.f), unit = __float2half2_rn(state_scale);
+            for (int token = threadIdx.x; token < 64; token += 32 * WARPS) {
+                const int pixel = window_pixel(geometry, window, token);
+                uint4 q1 = make_uint4(0, 0, 0, 0), q2 = q1;
+                if (pixel >= 0) {
+                    const char* p = static_cast<const char*>(head.input) + static_cast<size_t>(pixel) * 32;
+                    unsigned one[4], two[4];
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint4 a = ldq(p + 16 * h);
+                        const unsigned s[4] = {scaled(a.x, unit), scaled(a.y, unit), scaled(a.z, unit), scaled(a.w, unit)};
+                        unsigned c1[4], c2[4];
+                        #pragma unroll
+                        for (int n = 0; n < 4; ++n) {
+                            c1[n] = e4pair(s[n]);
+                            c2[n] = e4pair(bits(__hmul2(__hsub2(h2(s[n]), h2(f16pair(c1[n]))), sixteen)));
+                        }
+                        one[2 * h] = c1[0] | c1[1] << 16; one[2 * h + 1] = c1[2] | c1[3] << 16;
+                        two[2 * h] = c2[0] | c2[1] << 16; two[2 * h + 1] = c2[2] | c2[3] << 16;
+                    }
+                    q1 = to_fragment_order(make_uint4(one[0], one[1], one[2], one[3]));
+                    q2 = to_fragment_order(make_uint4(two[0], two[1], two[2], two[3]));
+                }
+                *reinterpret_cast<uint4*>(T + token * XS) = q1;
+                *reinterpret_cast<uint4*>(T + token * XS + 16) = q2;
+            }
+        } else if constexpr (IN == 2 || IN == 4) {
             const __half2 quarter = __float2half2_rn(0.25f * state_scale), sixteen = __float2half2_rn(16.f);
             const __half2 unit = __float2half2_rn(state_scale);
             for (int i = threadIdx.x; i < 128; i += 32 * WARPS) {
@@ -253,7 +283,7 @@ __global__ void window_pair_e4(Byte* state, Windows geometry, QW expand, QW grou
         #pragma unroll 1
         for (int job = warp; job < S * NG; job += WARPS) {
             int t = job / NG, r0 = (job % NG) * R;
-            auto from_t = [&](int m, int s, unsigned (&a)[4]) { load_fragment8(a, T + (r0 + m) * 16 * XS, XS, 32 * s); };
+            auto from_t = [&](int m, int s, unsigned (&a)[4]) { load_fragment8(a, T + (r0 + m) * 16 * XS, XS, IN == 5 ? 0 : 32 * s); };
             unit_mma<R, K / 32>(d, from_t, head.down, t);
             if constexpr (DT == 2) {
                 unsigned e[R][4][2];
@@ -421,6 +451,12 @@ __global__ void window_pair_e4(Byte* state, Windows geometry, QW expand, QW grou
     }
 #endif
 }
+// r5/tune-var: the kernel, and the instantiations with a register limit of their own in the sm_120 image (regs.cuh).
+template<int C, int WARPS, int R, int RQ, int HC, int IN, bool TAIL, int DT = 2, int RF = R>
+__global__ void window_pair_e4(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract, const Half* ffn_gain, QW qkv, const Half* temperature, const Half* wbias, QW project, const Half* gain, PairHead head, PairTail tail) { window_pair_e4_body<C, WARPS, R, RQ, HC, IN, TAIL, DT, RF>(state, geometry, expand, grouped, mid, contract, ffn_gain, qkv, temperature, wbias, project, gain, head, tail); }
+template<> __global__ NR_REGS(80) void window_pair_e4<64, 4, 2, 2, 1, 3, true, 2, 2>(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract, const Half* ffn_gain, QW qkv, const Half* temperature, const Half* wbias, QW project, const Half* gain, PairHead head, PairTail tail) { window_pair_e4_body<64, 4, 2, 2, 1, 3, true, 2, 2>(state, geometry, expand, grouped, mid, contract, ffn_gain, qkv, temperature, wbias, project, gain, head, tail); }
+template<> __global__ NR_REGS(152) void window_pair_e4<128, 4, 2, 2, 2, 3, true, 2, 2>(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract, const Half* ffn_gain, QW qkv, const Half* temperature, const Half* wbias, QW project, const Half* gain, PairHead head, PairTail tail) { window_pair_e4_body<128, 4, 2, 2, 2, 3, true, 2, 2>(state, geometry, expand, grouped, mid, contract, ffn_gain, qkv, temperature, wbias, project, gain, head, tail); }
+template<> __global__ NR_REGS(152) void window_pair_e4<128, 4, 2, 2, 2, 1, true, 2, 2>(Byte* state, Windows geometry, QW expand, QW grouped, QW mid, QW contract, const Half* ffn_gain, QW qkv, const Half* temperature, const Half* wbias, QW project, const Half* gain, PairHead head, PairTail tail) { window_pair_e4_body<128, 4, 2, 2, 2, 1, true, 2, 2>(state, geometry, expand, grouped, mid, contract, ffn_gain, qkv, temperature, wbias, project, gain, head, tail); }
 
 // E4M3 weights [N][K] (N a multiple of 32) -> the fragment-major order of batch4f / batchr (mid.cuh).
 __global__ void reorder_fm(const Byte* input, Byte* output, int count, int k) {

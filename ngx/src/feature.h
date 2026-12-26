@@ -9,6 +9,7 @@
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
+class SelfTune;   // selftune.h: a search of the plan while frames run (NR_SELFTUNE)
 
 struct Inputs {
     ID3D12Resource* color = nullptr;
@@ -96,6 +97,7 @@ private:
 
     const EngineApi* api = nullptr;
     void* bridge = nullptr;
+    SelfTune* tune = nullptr;   // null unless NR_SELFTUNE=1; ended ahead of the engine
     // A structured exception came out of the engine: it is not called again, not even to release it.
     std::atomic<bool> poisoned{false};
     // The engine never signalled its output fence for a frame it was handed: the fence was signalled from here.

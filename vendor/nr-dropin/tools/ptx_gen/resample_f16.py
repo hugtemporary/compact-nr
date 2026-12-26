@@ -9,22 +9,27 @@ from ptxgen import KernelConfig, Ptx
 from e4m3_common import fma_f16x2, ldg4
 
 
-def make_upsample_add_f16(cfg: KernelConfig, max_regs=None):
+def make_upsample_add_f16(cfg: KernelConfig, max_regs=None, rows=False):
     """Params: (u64 pIn, pSkip, pSkipGain, pInGain, pOut, u32 outW, u32 outH, u32 C, u32 useInGain)
-    Grid: (ceil(outW * outH * C / 2048), 1, 1), Block: 256. C: multiple of 8."""
-    name = "upsample_add_f16_ptx"
+    Grid: (ceil(outW * outH * C / 2048), 1, 1), Block: 256. C: multiple of 8.
+    rows: two more parameters (u32 row0, row1): the launch computes the output rows [row0, row1) of the field;
+    Grid: (ceil(outW * (row1 - row0) * C / 2048), 1, 1)."""
+    name = "upsample_add_f16_rows_ptx" if rows else "upsample_add_f16_ptx"
     p = Ptx(target=cfg.target, version=cfg.version)
     ptrs = ["pIn", "pSkip", "pSkipGain", "pInGain", "pOut"]
-    p.entry(name, [("u64", n) for n in ptrs] + [("u32", n) for n in ("outW", "outH", "C", "useInGain")], 0, 256,
+    p.entry(name, [("u64", n) for n in ptrs] + [("u32", n) for n in ("outW", "outH", "C", "useInGain") + (("row0", "row1") if rows else ())], 0, 256,
             max_regs=max_regs)
     p_in, p_skip, p_sg, p_ig, p_out = (p.load_param_u64(n) for n in ptrs)
     W, H, C, use_ig = (p.load_param_u32(n) for n in ("outW", "outH", "C", "useInGain"))
+    row0, row1 = (p.load_param_u32("row0"), p.load_param_u32("row1")) if rows else (None, None)
     idx = p.mad32(p.special("ctaid.x"), 256, p.special("tid.x"))
     c8 = p.shr32(C, 3)
+    if rows:
+        idx = p.add32(idx, p.mul32(p.mul32(row0, W), c8))
     px, y = p.reg("b32"), p.reg("b32")
     p.emit(f"div.u32 {px}, {idx}, {c8};")
     ch = p.shl32(p.sub32(idx, p.mul32(px, c8)), 4)
-    p.emit(f"@{p.setp('ge.u32', px, p.mul32(W, H))} ret;")
+    p.emit(f"@{p.setp('ge.u32', px, p.mul32(W, row1 or H))} ret;")
     p.emit(f"div.u32 {y}, {px}, {W};")
     x = p.sub32(px, p.mul32(y, W))
     in_w, in_h = p.shr32(W, 1), p.shr32(H, 1)
@@ -70,8 +75,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--target", default="sm_75")
+    ap.add_argument("--rows", action="store_true")
     args = ap.parse_args()
-    name, src = make_upsample_add_f16(KernelConfig(target=args.target))
+    name, src = make_upsample_add_f16(KernelConfig(target=args.target), rows=args.rows)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(src)
     print(name)
