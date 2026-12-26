@@ -363,6 +363,17 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.windows_at = 7; k.per_cta = t[9];
         k.value_unit = 2;
         k.slot = static_cast<size_t>(t[7] == 0 ? 0 : t[7] == 1 ? 1 : 2) * 128 * t[0];   // pair16_scratch<C, LOC> uint4
+    } else if (key == "window_pair_i8" && t.size() == 9 && t[8] > 0 && shaped({{1, sizeof(Grid)}, {4, 40}, {6, 8}, {7, 4}}, 8) && k.params.gridDimY == 1) {
+        // INT8 (mid_i8.cuh): C, WARPS, R, RQ, RF, HC, IN, LOC, NW. Arguments, buffers and bytes are window_pair16's.
+        k.kind = PAIR;
+        k.channels = t[0];
+        k.in = t[6] == 3 ? 3 : *reinterpret_cast<const int*>(k.args[4].data() + 36) ? 4 : 1;
+        k.width = k.arg<Grid>(1).width;
+        k.height = k.rows = k.arg<Grid>(1).height;
+        k.head_at = 4; k.tail_at = 5; k.scratch_at = 6;
+        k.windows_at = 7; k.per_cta = t[8];
+        k.value_unit = 2;
+        k.slot = static_cast<size_t>(t[7]) * 128 * t[0];
     } else if (key == "window_front16" && t.size() == 3 && shaped({{1, sizeof(Grid)}, {4, 40}, {5, 8}, {6, 4}}, 7) && k.params.gridDimY == 1) {
         // V2: C, WARPS, IN (3 or 5). The first half of window_pair16: reads its input, writes the windows' scratch.
         const Grid& g = k.arg<Grid>(1);
@@ -386,7 +397,7 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.head_at = -1; k.tail_at = 3; k.scratch_at = 4; k.tiles_at = 5;
         k.value_unit = 2;
         k.slot = static_cast<size_t>(576) * t[0];
-    } else if (key == "dw16" && t.size() == 4 && shaped({{2, 4}, {3, 4}, {9, 4}}, 10) && !k.arg<int>(9)) {
+    } else if ((key == "dw16" || key == "dw_i8") && t.size() == 4 && shaped({{2, 4}, {3, 4}, {9, 4}}, 10) && !k.arg<int>(9)) {
         k.kind = DEPTHWISE;   // V2: C, R, U, UP; U units of 16 R pixels per CTA
         k.channels = t[0];
         k.up = t[3] > 0;

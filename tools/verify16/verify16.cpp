@@ -84,7 +84,8 @@ int main(int argc, char** argv) {
                 const int C = k.channels, tiles = k.tiles_at < 0 ? 0 : num(k.tiles_at), windows = k.tiles_at >= 0 ? tiles / 4 : k.windows_at < 0 ? (int)r.grid : num(7);
                 std::vector<int> pt;
                 for (const char* key : {"window_pair16", "window_duo16a", "window_duo16b"}) if (pt.empty()) pt = flow::integers(k.name, key);
-                const int per = pt.size() == 10 ? pt[9] : 1;   // windows per CTA; its scratch is a slot for each
+                if (pt.empty()) pt = flow::integers(k.name, "window_pair_i8");
+                const int per = pt.size() == 10 ? pt[9] : pt.size() == 9 ? pt[8] : 1;   // windows per CTA; its scratch is a slot for each
                 if (k.tiles_at < 0 && (int)r.grid != (windows + per - 1) / per) { ++bad; std::printf("  launch %d: %u CTAs for %d windows\n", i, r.grid, windows); }
                 const long long y0 = -g.top, y1 = y0 + 8ll * (windows / g.columns), lo = std::max(0ll, y0), hi = std::min<long long>(g.height, y1);
                 if (windows % g.columns) { ++bad; std::printf("  launch %d: a band of windows ends inside a row of windows\n", i); }
@@ -147,7 +148,7 @@ int main(int argc, char** argv) {
                     rows(ptr(1), 2 * (w / 2) * C, 0, h / 2, inf, true, "pooled");
                 }
             } else if (k.kind == flow::DEPTHWISE) {
-                // dw16: state, value, width, height, taps, project, gain, up, low, start. CTA: k.cell consecutive pixels.
+                // dw16, dw_i8: state, value, width, height, taps, project, gain, up, low, start. CTA: k.cell consecutive pixels.
                 const int w = num(2), h = num(3), C = k.channels;
                 const long long c0 = (long long)num(9) * k.cell, c1 = std::min<long long>((long long)w * h, c0 + (long long)r.grid * k.cell);
                 rows(ptr(0), 2ll * C, c0, c1, (long long)w * h, true, "state");

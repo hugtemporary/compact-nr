@@ -2,7 +2,7 @@
 // where the FP16 path runs m16n8k16 (sm_80 and newer): 1 the global blocks, 2, 4, 8, 16 the levels of 512, 256, 128 and 64 channels, 32 the
 // four half-resolution blocks, 64 `first` and `last`. It needs the scales of <weights>.i8cal (NR_I8CAL=<file> another one): without
 // them, or on the FP8 path or an sm_75 image, every stage stays FP16 and the log says so. A stage outside the mask runs the FP16 kernels.
-    static constexpr int i8_stages = 1;   // the stages that have kernels
+    static constexpr int i8_stages = 31;   // the stages that have kernels
 
     void int8_setup(const wchar_t* weights) {
         int asked = 0;

@@ -70,7 +70,7 @@ struct Bench {
             if (e.type != CU_GRAPH_NODE_TYPE_KERNEL) { std::printf("node of type %d\n", e.type); std::exit(1); }
             OK(cuGraphKernelNodeGetParams(at, &e.k)); const char* s = nullptr; cuFuncGetName(&s, e.k.func); e.name = s ? s : "?";
             size_t cut = e.name.find("_cu_"); (void)cut;
-            for (const char* key : {"features_h16", "onepass32_hI", "window_pair16I", "window_front16I", "window_back16I", "dw16I", "warp_features", "onepass32_e4I", "first32_e4I", "last32_e4I", "duo32_e4I", "narrow16_e4I", "last16_e4I", "enc16_e4I", "narrow16_hI", "dw_bI", "level_e4I", "window_pair_e4I", "global_dense_e4I", "global_attention_fmI", "global_pool_fm", "dw_gI", "compose4", "features", "window_duo16aI", "window_duo16bI", "enc16_hI", "warp_hEPK", "global_dense_hI", "global_attention_hI"}) { size_t p = e.name.find(key); if (p != std::string::npos) { e.name = e.name.substr(p); break; } }
+            for (const char* key : {"features_h16", "onepass32_hI", "window_pair16I", "window_front16I", "window_back16I", "dw16I", "warp_features", "onepass32_e4I", "first32_e4I", "last32_e4I", "duo32_e4I", "narrow16_e4I", "last16_e4I", "enc16_e4I", "narrow16_hI", "dw_bI", "level_e4I", "window_pair_e4I", "global_dense_e4I", "global_attention_fmI", "global_pool_fm", "dw_gI", "compose4", "features", "window_duo16aI", "window_duo16bI", "window_pair_i8I", "dw_i8I", "enc16_hI", "warp_hEPK", "global_dense_hI", "global_attention_hI"}) { size_t p = e.name.find(key); if (p != std::string::npos) { e.name = e.name.substr(p); break; } }
             size_t ev_ = e.name.find("EvP"); if (ev_ != std::string::npos) e.name.resize(ev_); if (e.name.size() > 44) e.name.resize(44);
             nodes.push_back(e);
         }

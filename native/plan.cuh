@@ -100,7 +100,7 @@ inline const Allowed* allowed(const std::string& name) {
         {"NR_G16_CUT", 0, 32, 5}, {"NR_G16_TEAM", 1, 16, 5}, {"NR_G16_ROUNDS", 1, 64, 5}, {"NR_G16_ATT", 1, 4, 1},
         {"NR_V2_ROWS", 0, 12, 0}, {"NR_V2_ROWS_CTAS", 0, 64, 1},
         // INT8 (int8_host.cuh): integer sums give the same bytes in every shape.
-        {"NR_I8_SHAPE", 0, 6, 5},
+        {"NR_I8_SHAPE", 0, 6, 5}, {"NR_I8_MID", 0, 2, 5},
         // The one switch here whose values do NOT give the same picture (DECISIONS D58): which stages run on INT8 instead of FP16. Each
         // has passed the quality gate. For one value of it, all the others in this list still give the same bytes.
         {"NR_INT8", 0, 127, 0},
