@@ -1,5 +1,5 @@
 // The model inside the DLL (DECISIONS D49). ngx\build.ps1 -OneFile -Weights <file> links the weight file and, when they
-// lie beside it, its .qcal and .gcal into the DLL as resources NR_MODEL, NR_QCAL and NR_GCAL. The engine reads them
+// lie beside it, its .qcal, .gcal and .i8cal into the DLL as resources NR_MODEL, NR_QCAL, NR_GCAL and NR_I8CAL. The engine reads them
 // only when the weight file it is given does not exist: a file beside the DLL always wins, with its own calibration
 // files, because a .qcal or .gcal belongs to one model file and must not be applied to another.
 #pragma once

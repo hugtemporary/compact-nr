@@ -12,7 +12,7 @@
 #     -Sm75Only            with -OneFile: the SM75-only engine inside (native\build.ps1 -Sm75Only), for an RTX 20 alone:
 #                          out\onefile_sm75\nvngx_dlssnr.dll, beside the other one and not in its place.
 #     -Weights <file>      with -OneFile: the model inside the DLL (DECISIONS D49): that weight file and, when they lie
-#                          beside it, its .qcal and .gcal are linked in as resources, and the DLL needs nothing beside
+#                          beside it, its .qcal, .gcal and .i8cal are linked in as resources, and the DLL needs nothing beside
 #                          it: out\onefile_model\nvngx_dlssnr.dll (with -Sm75Only: out\onefile_model_sm75\). The engine's
 #                          objects are those of the build without -Weights, so "-Weights <file> -Relink" after it takes
 #                          seconds. A weight file beside the DLL still wins over the one inside (native\embed.cuh).
@@ -60,7 +60,7 @@ if ($OneFile) {
 if ($Weights) {
     # The model as resources of type RCDATA; rc reads the files at compile time, by paths with forward slashes.
     $lines = @("NR_MODEL RCDATA `"$($Weights -replace '\\', '/')`"")
-    foreach ($part in @(@('.qcal', 'NR_QCAL'), @('.gcal', 'NR_GCAL'))) {
+    foreach ($part in @(@('.qcal', 'NR_QCAL'), @('.gcal', 'NR_GCAL'), @('.i8cal', 'NR_I8CAL'))) {
         if (Test-Path -LiteralPath ($Weights + $part[0])) { $lines += "$($part[1]) RCDATA `"$(($Weights + $part[0]) -replace '\\', '/')`"" }
     }
     Set-Content -LiteralPath (Join-Path $obj 'weights.rc') -Value $lines -Encoding ascii

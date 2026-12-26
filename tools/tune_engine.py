@@ -56,6 +56,9 @@ Method:
     runs again; after three it stops with that said. (A power limit alone is no reason.)
   - Only switches whose settings give the same picture are searched (the engine accepts no other from a plan): launch
     shapes, bands, and which of two equivalent kernels runs a stage. Nothing with a quality cost is ever tried.
+  - One exception, on cards that run INT8 (RTX 30; DECISIONS D58): NR_INT8, which stages of the network run on INT8 instead of
+    FP16. Every stage has passed the quality gate; a setting with other stages than the incumbent's must give a picture close to
+    its (mean difference below 2 codes), one with the same stages the same bytes.
 """
 import argparse, contextlib, ctypes as C, hashlib, itertools, json, math, os, random, re, shlex, shutil, signal, statistics, struct, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -73,6 +76,8 @@ U, U64, P = C.c_uint32, C.c_uint64, C.c_void_p
 #   path     "fp8" (V1; NATIVE N15) or "fp16" (V2; NATIVE N13, N17)
 #   values   what to try; the first one is the engine's default (not tried)
 #   quick    the values of --quick: what the notes of the rounds leave open, for a shared card or a first look
+INT8_ALL = 1                                                     # the engine's default on an RTX 30: Engine::i8_stages (native/int8_host.cuh)
+INT8_VALUES = [INT8_ALL, 0] + [INT8_ALL & ~(1 << b) for b in range(7) if INT8_ALL >> b & 1 and INT8_ALL & ~(1 << b)]
 SWITCHES = [
     # name,              path,   values,                                  quick,              what it is
     ("NR_FLOW",          "fp8",  [6, 0, 3, 4, 5, 7, 8, 10, 12],           [6, 0, 4, 8],       "bands of rows per kernel in the frame's graph"),
@@ -107,7 +112,11 @@ SWITCHES = [
     ("NR_G16_CUT",       "fp16", ["0:0:0:0", "0:2:0:2", "0:3:0:3", "0:4:0:4"], ["0:0:0:0", "0:2:0:2"], "global contract and project: CTAs per SM of a job table"),
     ("NR_G16_ATT",       "fp16", ["2:3", "1:1", "1:2", "1:3", "2:2", "4:2"], ["2:3", "1:1", "1:2"], "global attention: warps a CTA, query tiles a warp"),
     ("NR_V2_ROWS",       "fp16", [0, 4, 8, 12],                           [0, 8, 12],         "window blocks of 256 (4) and 512 (8) channels in CTAs of row tiles"),
+    # Cards that run INT8 only (table() leaves them out elsewhere). NR_INT8 is the exception of DECISIONS D58: other stages, another picture.
+    ("NR_INT8",          "fp16", INT8_VALUES,                             INT8_VALUES,        "the stages on INT8 (int8_host.cuh): all, none, all but one"),
+    ("NR_I8_SHAPE",      "fp16", ["0:1:0:1", "1:0:1:0", "2:2:2:2", "5:5:5:5"], ["0:1:0:1", "1:1:1:1"], "launch shapes of the global INT8 products"),
 ]
+INT8_ONLY = ("NR_INT8", "NR_I8_SHAPE")
 V1 = {name: values for name, path, values, _, _ in SWITCHES if path == "fp8"}
 V2 = {name: values for name, path, values, _, _ in SWITCHES if path == "fp16"}
 QUICK = {name: quick for name, _, _, quick, _ in SWITCHES}
@@ -342,6 +351,14 @@ def child(job_file):
             hashes.append(hashlib.sha256(readback.raw).hexdigest())
         return hashes
 
+    def stages(env, text=None):
+        """The stages on INT8 a setting asks for: settings that differ in it may differ in the picture (DECISIONS D58)."""
+        found = re.findall(r"^\s*NR_INT8\s*=\s*(\d+)", text, re.M) if text else [env["NR_INT8"]] if "NR_INT8" in env else []
+        return str(found[-1]) if found else "default"
+
+    def sample():
+        return readback.raw[::1009]                              # of the last picture read: every channel, all over the frame
+
     def leg(eng):
         return statistics.median([run(eng, 2) for _ in range(job.get("block", 6))][2:])
 
@@ -358,7 +375,8 @@ def child(job_file):
     out["early"] = early is not None
     base = engine(job["incumbent"])
     out["incumbent_log"] = base[3]
-    reference = pictures(base)
+    reference, near = pictures(base), sample()
+    out["stages"] = stages(job["incumbent"])
     out["reference"] = hashlib.sha256("".join(reference).encode()).hexdigest()[:16]
     if len(set(reference)) < 2:
         raise RuntimeError("the default engine gives the same picture every frame: the check would mean nothing")
@@ -387,7 +405,13 @@ def child(job_file):
         row["state"] = "checking"
         save()
         got = pictures(eng)                                      # its first frames against the incumbent's first frames
-        if got != reference:
+        other = stages(task["env"], task.get("text")) != out["stages"]
+        apart = statistics.fmean(abs(a - b) for a, b in zip(sample(), near)) if other else 0.0
+        if other:
+            row["apart"] = round(apart, 3)                       # codes, mean, frame 6
+        if other and apart >= 2.0:
+            row["state"], row["why"] = "refused", f"other stages on INT8, and its picture is {apart:.1f} codes from the incumbent's"
+        elif not other and got != reference:
             row["state"], row["why"] = "refused", f"its picture differs from the default's ({sum(a != b for a, b in zip(got, reference))} of {len(got)} frames)"
         else:
             row["state"] = "timing"
@@ -455,7 +479,7 @@ class Search:
         self.holds, self.card_seconds, self.slow_in_a_row = 0, 0.0, 0
         self.began = time.monotonic()
         self.thermal, self.notes, self.controls = [], [], []
-        self.reference = None
+        self.reference = {}                                      # stages on INT8 -> the incumbent's picture
         self.incumbent_log = {}
         self.random = random.Random(a.seed)
         self.default = settings_of(a.default)                    # {} but in a test of the rule
@@ -600,7 +624,7 @@ class Search:
                         self.controls.append(savings(r["blocks"]))
                     continue
                 k, label, setting, _ = group[at]
-                row = {"state": r["state"], "env": setting, "log": r.get("log", {}), **({"blocks": r["blocks"]} if r["state"] == "timed" else {"why": r["why"]})}
+                row = {"state": r["state"], "env": setting, "log": r.get("log", {}), **({"blocks": r["blocks"]} if r["state"] == "timed" else {"why": r["why"]}), **({"apart": r["apart"]} if "apart" in r else {})}
                 if r["state"] == "failed":
                     failures[label] = failures.get(label, 0) + 1
                     if failures[label] < 3:
@@ -622,9 +646,7 @@ class Search:
             self.notes.append(f"a process ended before the first candidate ({why})")
             return
         self.incumbent_log = data["incumbent_log"]
-        if self.reference is None:
-            self.reference = data["reference"]
-        elif self.reference != data["reference"]:
+        if self.reference.setdefault(data.get("stages"), data["reference"]) != data["reference"]:
             raise Aborted("the incumbent's picture is not the same in every process: no comparison can hold")
 
     # ---- selection -----------------------------------------------------------------------------------------------------
@@ -653,7 +675,7 @@ class Search:
             self.frame_ms = statistics.median(b[1] for l in timed for b in got[l]["blocks"])
             for l in timed:
                 blocks_of.setdefault(l, []).append(got[l]["blocks"])
-                rows[l] = {"state": "timed", "env": settings[l], "round": number + 1, "log": got[l].get("log", {}), **self.score(blocks_of[l])}
+                rows[l] = {"state": "timed", "env": settings[l], "round": number + 1, "log": got[l].get("log", {}), **({"apart": got[l]["apart"]} if "apart" in got[l] else {}), **self.score(blocks_of[l])}
             ranked = sorted(timed, key=lambda l: -rows[l]["saving"])
             alive = ranked if not halve else [l for l in ranked[:max(1, (len(ranked) + 1) // 2)] if rows[l]["saving"] + 3 * rows[l]["error"] > self.least(rows[l]["default_ms"])]
             if number + 1 < len(rounds) and alive:
@@ -684,6 +706,8 @@ class Search:
             table = {**table, "NR_V2_TWO": sorted(table["NR_V2_TWO"])}   # m16n8k8: the engine's default is 0
         if not Path(self.a.weights + ".narrow").is_file():
             table = {k: v for k, v in table.items() if k not in ("NR_V2_NARROW", "NR_NARROW_PAIR")}
+        if not (80 <= self.card["sm"] < 89 or "NR_INT8" in self.default):
+            table = {k: v for k, v in table.items() if k not in INT8_ONLY}
         return {k: v for k, v in table.items() if re.search(self.a.only, k)}
 
     def singles(self, table, incumbent):
@@ -970,7 +994,7 @@ class Search:
         lines, plan_file = [], self.out / "compact_nr.plan"
         if plan:
             lines = [f"# found by tune_engine.py on {date}: {Path(self.a.dll).name}, {path} path, {self.width}x{self.height}",
-                     f"# against the defaults: {-verdict['saving']:+.3f} ms a frame of {verdict['default_ms']:.3f} ms, same picture bit for bit",
+                     f"# against the defaults: {-verdict['saving']:+.3f} ms a frame of {verdict['default_ms']:.3f} ms, " + ("other stages on INT8: a picture as good, not the same bytes" if "NR_INT8" in plan else "same picture bit for bit"),
                      f"card = {card['name']}", f"sms = {card['sms']}"]
             if re.match(r"\d", card["driver"]):                  # the engine checks it: another driver, another search
                 lines.append(f"driver = {card['driver']}")
@@ -1009,7 +1033,7 @@ class Search:
         if self.controls:
             c = [statistics.median(v) for v in self.controls]
             text += ["", f"Controls, a fresh default against the default ({len(c)} engines): median {statistics.median(c):+.4f}, spread {spread(c):.4f}, from {min(c):+.4f} to {max(c):+.4f} ms"]
-        text += ["", "One switch at a time (same picture bit for bit unless REFUSED):"] + ranked(result["singles"])
+        text += ["", "One switch at a time (same picture bit for bit unless REFUSED; NR_INT8: other stages, another picture):"] + ranked(result["singles"])
         if result.get("shapes") and result["shapes"].get("launches"):
             text += ["", "The six 32-channel launches alone (the engine's NR_V2_BENCH; place -1 and band 0 are its own choice):"]
             text += [f"  {n:8s} own {r['own_ms']:.3f} ms; best: place {r['best'][0]}, band {r['best'][1]}, {r['best_ms']:.3f} ms{'  -> into NR_V2_SHAPE' if r['wins'] else ''}"
@@ -1094,7 +1118,7 @@ class Search:
         bad = 0
         for label, r in self.against([("plan", task)], 3):
             bad += r["state"] != "timed"
-            out.append(f"  NOT IDENTICAL, NOT USED OR FAILED: {r.get('why')}" if r["state"] != "timed" else f"  identical picture; {r['text']}   engine: switches: {r['log'].get('switches', '?')}")
+            out.append(f"  NOT IDENTICAL, NOT USED OR FAILED: {r.get('why')}" if r["state"] != "timed" else f"  {'picture %.2f codes away (other stages on INT8)' % r['apart'] if 'apart' in r else 'identical picture'}; {r['text']}   engine: switches: {r['log'].get('switches', '?')}")
         body = cudrv.scrub("\n".join(out) + "\n", [plan_file.resolve().parent, HERE, Path.home(), tempfile.gettempdir(), Path(self.a.dll).resolve().parent])
         (self.out / "engine_replay.txt").write_text(body, encoding="utf-8")
         self.say(body)

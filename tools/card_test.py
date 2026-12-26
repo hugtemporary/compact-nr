@@ -15,7 +15,7 @@ It reads the card, then runs, each step a script of its own that can also be run
   selftest    selftest.py: the engine's own check of its picture on every path the card has (hash, same bytes twice,
               history in range, FP8 against FP16 where both run)
   frame       card.py at 1920x1080: the frame's time on the card, a fresh process per setting. A card that runs the
-              FP16 path (RTX 20 and 30) gets card.py's whole FP16 list; a card that runs FP8 (RTX 40 and newer) gets
+              FP16 path (RTX 20 and 30) gets card.py's whole FP16 list, an RTX 30 its INT8 stages one by one too; a card that runs FP8 (RTX 40 and newer) gets
               default, small, half, the FP16 path on that card, and the time of every kernel
   sizes       only when --sizes names other sizes: card.py there, default and small, and the FP16 path on an FP8 card
   fp8weights  on an FP8 card, when model_fp8.fp16 is in the folder (weights trained for FP8: dropin_pack.py makes the
@@ -104,6 +104,7 @@ def main():
     except Exception as e:
         sys.exit(f"no NVIDIA card can be read through the display driver ({type(e).__name__}: {e})")
     fp16 = cu.sm < 89 or "sm75" in dll.name.lower()         # the path the engine takes by itself on this card
+    int8 = 80 <= cu.sm < 89 and "sm75" not in dll.name.lower()   # the image and the card that run stages on INT8 (NR_INT8)
     turing = fp16 and (cu.sm < 80 or "sm75" in dll.name.lower())   # the image that runs the kernels the pack has variants of
     fp8_weights = weights.with_name("model_fp8.fp16")
     work = Path(a.out).resolve().parent
@@ -112,9 +113,9 @@ def main():
     head = [f"card_test.py, {time.strftime('%Y-%m-%d %H:%M')}, steps {','.join(steps)}{' (--quick)' if a.quick else ''}",
             f"card: {cu.describe()}",
             "nvidia-smi (name, driver, MiB, C, W limit, MHz max): " + (", ".join(smi) if smi else "not available"),
-            f"path the engine takes on this card: {'V2, FP16' if fp16 else 'V1, FP8 (FP16 accumulation)'}",
+            f"path the engine takes on this card: {'V2, FP16 with INT8 products' if int8 else 'V2, FP16' if fp16 else 'V1, FP8 (FP16 accumulation)'}",
             f"engine: {dll.name}, {dll.stat().st_size} bytes, SHA-256 {digest(dll)}",
-            ("weights: the model inside the DLL" if not weights.is_file() else f"weights: {weights.name} {digest(weights)}, .qcal {digest(Path(str(weights) + '.qcal'))}, .gcal {digest(Path(str(weights) + '.gcal'))}")
+            ("weights: the model inside the DLL" if not weights.is_file() else f"weights: {weights.name} {digest(weights)}, .qcal {digest(Path(str(weights) + '.qcal'))}, .gcal {digest(Path(str(weights) + '.gcal'))}, .i8cal {digest(Path(str(weights) + '.i8cal'))}")
             + (f"; {fp8_weights.name} {digest(fp8_weights)}, .qcal {digest(Path(str(fp8_weights) + '.qcal'))}" if fp8_weights.is_file() else ""),
             f"system: {platform.system()} {platform.release()} {platform.version()}, Python {platform.python_version()}"]
     print("\n".join(head), flush=True)
@@ -141,9 +142,9 @@ def main():
                                           "--out", work / "selftest_result.txt"], "selftest_result.txt")
             elif step == "frame":
                 if a.quick:
-                    runs = short + (["ptx12", "nodes", "nodes12"] if turing else ["nodes"])
+                    runs = short + (["ptx12", "nodes", "nodes12"] if turing else ["allfp16", "nodes", "nodesfp16"] if int8 else ["nodes"])
                 elif fp16:
-                    runs = card.default_runs(True).split(",")
+                    runs = card.default_runs(True, int8).split(",")
                 else:
                     runs = ["default", "small", "half", "fp16", "nodes"]
                 run(step, "card.py 1920x1080", [script("card.py"), *common, "--runs", ",".join(runs), "--frames", a.frames,

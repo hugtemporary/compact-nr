@@ -31,7 +31,8 @@ from pathlib import Path
 U, U64, P = C.c_uint32, C.c_uint64, C.c_void_p
 NARROW = "<the .narrow file of this folder>"     # replaced by the file's path when a run asks for it
 # One line per run: name, the engine's switches, when it runs, what is read, what it is.
-#   when   "always": for every DLL;  "fp16": in the default list of the RTX 20 DLL (the FP16 path);  "ask": only when named
+#   when   "always": for every DLL;  "fp16": in the default list of the RTX 20 DLL (the FP16 path);  "ask": only when named;
+#          "int8": an RTX 30, whose default runs stages on INT8 (native/int8_host.cuh; card_test.py names them there)
 #   read   "frame": the frame's time over --frames frames;  "log": the engine is only made, the result is in its log
 #   A switch whose value is None is left to the environment's default with the plan file read (NR_PLAN is not set to 0).
 # To add a run (a new switch of the engine, a new NR_PTX bit): one line here, nothing else. The order of the lines is
@@ -44,6 +45,15 @@ RUNS = [
     ("ptx12",     {"NR_PTX": "12"},           "fp16",   "frame", "the levels of 512 and 256 channels on nr-dropin's kernels, in bands since 26 December"),
     ("nodes",     {"NR_NODES": "1"},          "always", "log",   "the time of every kernel of the frame, each alone"),
     ("nodes12",   {"NR_NODES": "1", "NR_PTX": "12"},  "fp16", "log", "the same with ptx12's kernels"),
+    ("allfp16",   {"NR_INT8": "0"},           "int8",   "frame", "every stage in FP16: what this card ran before INT8 (a slightly different picture)"),
+    ("nodesfp16", {"NR_NODES": "1", "NR_INT8": "0"}, "int8", "log", "the time of every kernel, all in FP16"),
+    ("no1024",    {"NR_INT8": "126"},      "int8",   "frame", "the global blocks in FP16, the others as the default has them"),
+    ("no512",     {"NR_INT8": "125"},      "int8",   "frame", "the 512-channel level in FP16, the others as the default has them"),
+    ("no256",     {"NR_INT8": "123"},      "int8",   "frame", "the 256-channel level in FP16, the others as the default has them"),
+    ("no128",     {"NR_INT8": "119"},      "int8",   "frame", "the 128-channel level in FP16, the others as the default has them"),
+    ("no64",      {"NR_INT8": "111"},      "int8",   "frame", "the 64-channel level in FP16, the others as the default has them"),
+    ("nohalf32",  {"NR_INT8": "95"},       "int8",   "frame", "the half-resolution 32-channel blocks in FP16, the others as the default has them"),
+    ("noends32",  {"NR_INT8": "63"},       "int8",   "frame", "the first and the last block in FP16, the others as the default has them"),
     ("tiles12",   {"NR_V2_ROWS": "12"},       "fp16",   "frame", "the 512 and 256-channel windows cut into as many blocks as the card has units, or a multiple (same picture)"),
     ("ptx255",    {"NR_PTX": "255"},          "fp16",   "frame", "every block of the network on nr-dropin's kernels (its whole FP16 path inside this engine)"),
     ("nodes255",  {"NR_NODES": "1", "NR_PTX": "255"}, "fp16", "log", "the same with nr-dropin's kernels everywhere"),
@@ -119,8 +129,8 @@ def run_of(name):
     return None
 
 
-def default_runs(fp16):
-    return ",".join(n for n, _, when, _, _ in RUNS if when == "always" or (fp16 and when == "fp16"))
+def default_runs(fp16, int8=False):
+    return ",".join(n for n, _, when, _, _ in RUNS if when == "always" or (int8 and when == "int8") or (fp16 and when == "fp16" and not (int8 and n.startswith(("ptx", "p12", "p60", "p255", "nodes12", "nodes255")))))
 
 
 STAGES = ["in, 32 ch", "64 ch", "128 ch", "256+512", "global", "256+512 up", "128 ch up", "64 ch up", "32 ch, out"]

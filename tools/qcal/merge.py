@@ -6,7 +6,7 @@ Reads <weights> and <weights>.qcal (tools/qcal/gptq.py) and writes into <out fol
   <name>        the model file where every tensor of the .qcal replaces the model's own;
   <name>.qcal   a header without tensors: it tells the engine that the weights are on the E4M3 grid as they are, and
                 carries the term counts of the .qcal that was merged;
-  <name>.gcal   a copy, when there is one.
+  <name>.gcal, <name>.i8cal   copies, when they are there.
 The FP8 path packs these weights as it packed the .qcal's; the FP16 path, which ran the model's own weights, now runs
 the same rounded ones.
 
@@ -114,9 +114,9 @@ def main():
             out.write(body)
     terms = struct.unpack_from("<4i", qcal, 16)
     Path(str(folder / weights.name) + ".qcal").write_bytes(struct.pack("<8sII4i", b"CNRQCAL\0", 1, 0, *terms))
-    gcal = Path(str(weights) + ".gcal")
-    if gcal.is_file():
-        shutil.copyfile(gcal, str(folder / weights.name) + ".gcal")
+    for suffix in (".gcal", ".i8cal"):
+        if Path(str(weights) + suffix).is_file():
+            shutil.copyfile(str(weights) + suffix, str(folder / weights.name) + suffix)
     size = (folder / weights.name).stat().st_size
     print(f"{folder / weights.name}: {replaced} of {count} tensors taken from the .qcal"
           + (f", {stored} stored as bytes" if packed else "") + f"; {len(model)} -> {size} bytes; term counts {terms}")
