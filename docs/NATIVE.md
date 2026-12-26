@@ -125,7 +125,7 @@ The author's brief of 2026-12-22 for this folder:
 - **SM75 is the ceiling of the SM75 image** (DECISIONS §D16: the DLL also carries SM80, SM89 and SM120 images).
   Nothing newer than Turing in it: `m16n8k8` FP16 MMA, `m8n8k16` INT8 MMA, no `cp.async`, no `m16n8k16`, no FP8. Its
   build flag stays `-arch=sm_75`.
-- INT8 is allowed if it raises throughput: on the RTX 30 (KERNELS §K9), not on the RTX 20 (DECISIONS §D57).
+- INT8 is allowed if it raises throughput: RTX 30 only (KERNELS §K9, DECISIONS §D57).
 - The loop is: optimize, measure throughput, optimize again. Every step is measured (CONVENTIONS §C4).
 
 ## N5. Building and running here
@@ -482,8 +482,7 @@ and no permutation of the K axis anywhere: a state has one form, and an epilogue
   0: the captured chain), `NR_V2_FLOW_ROWS` (80), `NR_V2_FLOW_FIRST` (0.3). The global stage stays whole kernels. The
   log at 1080p: "66 kernels, 23 of them in up to 6 bands of rows: 171 launches". Every level has its own stretch of the
   windows' scratch buffer and of the value field. The global stage, 43 of the 66 kernels, is still a chain.
-- **Bit identity.** `NR_V2_EDGE` and `NR_V2_FLOW` give the same bytes in every state. `NR_V2=0` is the FP16 path of
-  before round v2, which differs within one code. `NR_MID16=7` and `NR_V2_ONEPASS=0` are **not** the default
+- **Bit identity.** `NR_V2_EDGE` and `NR_V2_FLOW` give the same bytes in every state. `NR_V2=0`, the path of before round v2, differs within one code. `NR_MID16=7` and `NR_V2_ONEPASS=0` are **not** the default
   picture (6 of 6 frames differ; both are valid roundings within a code of PyTorch).
 - `NR_V2_EDGE` is 0 at half resolution and without the one-pass kernels. With `NR_ONEPASS_POOL=0` the level-0 state
   stays in natural order and the 64-channel window kernel pools it itself.
@@ -941,7 +940,7 @@ Other sizes and cards, latest readings:
   geometry of §N18, round 5.
 - On an RTX 30: INT8 (−2.70 ms of 11.3 on machine A with its image, note of 2026-12-27), the variants, the tuner, a game, round 5. An RTX 40 (`sm_89` image), an AMD card.
 - In a game: nothing of round 5; not the FP16 path, not half resolution, not the fallback chain.
-- 4K on any engine since round 2; the watchdog of `level_e4` firing; `verify16` at half resolution; card memory with `NR_PTX=255`.
+- 4K since round 2; the watchdog of `level_e4` firing; `verify16` at half resolution; card memory with `NR_PTX=255`.
 
 ## N21. Round 5: kernels, bands and the narrow ends joined (2026-12-26)
 
@@ -966,7 +965,7 @@ Reports: `docs/reports/round5/integ.md` first. **With no switch and no `.narrow`
   that `NR_NARROW` names refuses the creation. V1: `narrow16.cuh`, `enc16.cuh`, `last16.cuh`, KIND 3 of `duo32_e4`; V2: `narrow16_f16.cuh`, EDGE 2 and 4 of `onepass32_h`, max 1 code from the same
   narrow network in PyTorch. The log: 62 kernels, 141 launches (V1); 65 kernels, 165 launches (V2). Times: §N20; gate WORSE on V1.
 - **`NR_PTX=12`**: nr-dropin's 512 and 256-channel kernels, now in the bands (kind `TOKENS` of `flow.cuh`: bands counted in tokens, ending at a whole CTA). Another rounding of the FP16
-  network, as close to PyTorch as the default (max 1 code, 4.24e-7 against 4.29e-7). −0.27 to −0.35 ms on `m16n8k16`, −0.50 to −0.58 on SM75 on A. The first thing to time on a Turing card.
+  network, as close to PyTorch as the default (max 1 code, 4.24e-7 against 4.29e-7). −0.27 to −0.35 ms on `m16n8k16`, −0.50 to −0.58 on SM75 on A. Waits for a Turing card (DECISIONS §D59).
 - **`NR_PADDING=small`** (§N16). −0.15 to −0.21 ms on V1 (one run −0.08), −0.25 to −0.32 on `m16n8k16`, −0.28 to −0.48 on SM75 on A. Gate WORSE on V1: seq-004102 ×1.15 and 0.4 codes darker, the six photographs ×1.07.
 
 **For a Turing card.** `tools/turing/` holds every kernel of an SM75-only DLL to a Turing SM's CTAs on a newer card; it puts `NR_PTX=12` first (−0.9 ms of 8 at 1216×704).
