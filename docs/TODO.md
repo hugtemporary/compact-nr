@@ -1,6 +1,7 @@
 # What is left
 
-Work decided or waiting, and where the detail is. Done items leave (AGENTS §6).
+Work that is decided or waiting, with the place that holds the detail. An item that is done leaves this file; its
+result goes to the owning document and the ledger. An open item says enough to be picked up cold.
 Decisions: [DECISIONS.md](DECISIONS.md).
 
 ## Order of work (DECISIONS §D54)
@@ -66,6 +67,12 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
   has no recorded hashes for the merged weights.
 - **Next (user): the FP16 path's card memory**: end of `measurements/2026-12-27.md`.
-- **INT8 for the RTX 30 (user, 2026-12-27)**: s8 `m16n8k32` on V2, towards 10 ms on an RTX 3060.
-  Needs an R3 exception (`reports/round5/scout.md`, §Q6).
-- For the author: 2:4 sparse weights, FP4 in the global blocks (same report).
+- **INT8 for the RTX 30 (user, 2026-12-27)**: s8 `m16n8k32` (sm_80 and newer) in place of f16 `m16n8k16` on the V2 path.
+  - Why: an RTX 3060 takes 15.5 ms at 1080p and the aim is about 10. Its tensor cores alone need about 8 ms in FP16 (computed: 28 SMs
+    at 1.85 GHz), about 4 in INT8. Probed on machine A only: one product takes 0.55 of its FP16 time; the bound on the frame there
+    is −4.7 ms. The emulated error is below E4M3's with a scale per input channel (`reports/round5/scout.md`, section 2).
+  - Before the kernels: the user's agreement to an exception to R3 (s32 sums), as an entry in DECISIONS; and the full card test
+    of an RTX 3060 on round 5's kernels ("Waiting for hardware"), which is the time to beat.
+  - Order: the levels of 64 to 1024 channels first (little error, most of the time to gain), the 32-channel blocks last (they
+    carry the error). Calibration, and when INT8 is kept: QUANTIZATION §Q6.
+- For the author: 2:4 sparse weights, FP4 in the global blocks (`reports/round5/scout.md`, sections 3 and 4).
