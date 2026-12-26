@@ -1,7 +1,7 @@
 # What is left
 
-Work that is decided or waiting, with the place that holds the detail. An item that is done leaves this file; its
-result goes to the owning document and the ledger. Decisions: [DECISIONS.md](DECISIONS.md).
+Work decided or waiting, and where the detail is. Done items leave (AGENTS §6).
+Decisions: [DECISIONS.md](DECISIONS.md).
 
 ## Order of work (DECISIONS §D54)
 
@@ -66,5 +66,6 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
   has no recorded hashes for the merged weights.
 - **Next (user): the FP16 path's card memory**: end of `measurements/2026-12-27.md`.
-- INT8 on V2: an exception to R3 (`reports/round5/scout.md`).
+- **INT8 for the RTX 30 (user, 2026-12-27)**: s8 `m16n8k32` on V2, towards 10 ms on an RTX 3060.
+  Needs an R3 exception (`reports/round5/scout.md`, §Q6).
 - For the author: 2:4 sparse weights, FP4 in the global blocks (same report).
