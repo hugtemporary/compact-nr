@@ -34,6 +34,15 @@
 //   --alone              the DLL's folder holds nothing but it, weights and logs, and no module was loaded from
 //                        outside the Windows folder besides this program and the DLL.
 //   --abuse              before anything else, every export is called with null and wild arguments.
+//   --controls <plan>    the DLSSNR.* look controls to send, instead of LarpMoreBetter's defaults. A plan is steps
+//                        "frame:Name=value,Name=value" with a semicolon between them, each from its frame on; names Style,
+//                        Tone, Structure, Skin, AutoMask; a value is a type letter and a number (i int, u unsigned, f float,
+//                        d double: f0.16, i2, fnan, finf), or x: not in the map (any more). "none": none is ever sent.
+//   --compact <plan>     the same for the CompactNR.* parameters (hosts send them as f).
+//   --direct <plan>      the same for the engine driven directly: what the DLL must be equal to (all as f; not named: the
+//                        model's own value).
+//   --strict             the parameter map gives a number only as the type it was set with.
+//   Every run prints one hash over all pictures the DLL gave, to compare two runs or two DLLs.
 //   --no-data-path       init is given no folder (a host that has none): the DLL's log then goes beside the DLL.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -396,7 +405,48 @@ typedef NgxResult (__cdecl* RequirementsFn)(IDXGIAdapter*, const void*, NgxFeatu
 typedef NgxResult (__cdecl* ScratchFn)(int, const NVSDK_NGX_Parameter*, size_t*);
 typedef uint32_t (__cdecl* U32Fn)(void);
 
+// --controls, --compact, --direct.
+static const char* const CONTROL_NAMES[] = {"Style", "Tone", "Structure", "Skin", "AutoMask"};
+static const char* const HOST_NAMES[] = {"DLSSNR.Style", "DLSSNR.LocalToneStrength", "DLSSNR.LocalStructureStrength", "DLSSNR.SkinStructureStrength", "DLSSNR.UseAutoMask"};
+struct Step { size_t frame; int control; char type; double value; };
+struct Plan {
+    bool given = false;
+    std::vector<Step> steps;
+    void parse(const std::string& text) {
+        given = true;
+        if (text == "none") return;
+        size_t frame = 0;
+        for (size_t at = 0; at < text.size();) {
+            const size_t end = text.find_first_of(",;", at);
+            std::string part = text.substr(at, end == std::string::npos ? end : end - at);
+            const size_t colon = part.find(':');
+            if (colon != std::string::npos) { frame = (size_t)atoi(part.c_str()); part = part.substr(colon + 1); }
+            const size_t equal = part.find('=');
+            CHECK(equal != std::string::npos && equal + 1 < part.size());
+            Step s{frame, -1, part[equal + 1], atof(part.c_str() + equal + 2)};
+            for (int i = 0; i < 5; ++i) if (part.substr(0, equal) == CONTROL_NAMES[i]) s.control = i;
+            CHECK(s.control >= 0 && strchr("iufdx", s.type));
+            steps.push_back(s);
+            at = end == std::string::npos ? text.size() : end + 1;
+        }
+    }
+    // What changes at `frame`, into a map, under `names` (or "CompactNR." and the short name).
+    void apply(ParamMap& p, size_t frame, bool host) const {
+        for (const Step& s : steps) {
+            if (s.frame != frame) continue;
+            const std::string name = host ? HOST_NAMES[s.control] : std::string("CompactNR.") + CONTROL_NAMES[s.control];
+            if (s.type == 'i') p.Set(name.c_str(), (int)s.value);
+            else if (s.type == 'u') p.Set(name.c_str(), (unsigned)(long long)s.value);
+            else if (s.type == 'f') p.Set(name.c_str(), (float)s.value);
+            else if (s.type == 'd') p.Set(name.c_str(), s.value);
+            else p.erase(name.c_str());
+        }
+    }
+};
+
 struct Options {
+    Plan controls, compact, direct;
+    bool strict = false;
     std::string dll, engine, seq, out, mode = "list";
     size_t frames = 60;
     uint32_t pace = 40;
@@ -417,7 +467,7 @@ static std::wstring wide(const std::string& s) { return std::wstring(s.begin(), 
 
 // Evaluate parameters, named and typed as LarpMoreBetter's nr.rs sets them.
 static void set_evaluate(ParamMap& p, Surfaces& t, float vectors_scale_x, float vectors_scale_y, bool reset,
-                         float intensity, bool model) {
+                         float intensity, bool model, bool look = true) {
     if (model) {
         static const char* const names[] = {"Style", "Tone", "Structure", "Skin", "Noise", "Blend", "MainGain", "FullSkip", "Skip0", "Skip1", "Skip2", "Skip3", "Skip4"};
         for (int i = 0; i < 13; ++i) p.Set((std::string("CompactNR.") + names[i]).c_str(), MODEL_E.v[i]);
@@ -443,6 +493,7 @@ static void set_evaluate(ParamMap& p, Surfaces& t, float vectors_scale_x, float 
     p.Set("DLSSNR.DepthInverted", 1);
     p.Set("DLSSNR.Enabled", 1);
     p.Set("DLSSNR.Intensity", intensity);
+    if (!look) return;
     p.Set("DLSSNR.LocalStructureStrength", 0.26f);
     p.Set("DLSSNR.LocalToneStrength", 0.16f);
     p.Set("DLSSNR.SkinStructureStrength", 0.18f);
@@ -667,7 +718,7 @@ static std::string folder_of(const std::string& path) {
 static bool direct_run(Gpu& gpu, Surfaces& tex, const Sequence& seq, const std::vector<std::vector<uint8_t>>& inputs,
                        const std::vector<std::vector<uint8_t>>& motions, HMODULE engine, const std::string& weights,
                        float intensity, bool model, std::vector<std::vector<uint8_t>>& out, std::string* error,
-                       double* create_ms) {
+                       double* create_ms, const Plan* plan = nullptr) {
     auto e_error = (const char* (*)())GetProcAddress(engine, "nr_d3d12_error");
     auto e_create = (int (*)(const wchar_t*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void**))GetProcAddress(engine, "nr_d3d12_create");
     auto e_destroy = (void (*)(void*))GetProcAddress(engine, "nr_d3d12_destroy");
@@ -696,9 +747,18 @@ static bool direct_run(Gpu& gpu, Surfaces& tex, const Sequence& seq, const std::
         auto e_params = (int (*)(void*, const ModelParams*))GetProcAddress(engine, "nr_d3d12_set_params");
         CHECK(e_params && !e_params(bridge, &MODEL_E));
     }
+    auto e_set = (int (*)(void*, const ModelParams*))GetProcAddress(engine, "nr_d3d12_set_params");
+    ModelParams now = {sizeof(ModelParams), 1, {2.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}};
     for (size_t k = 0; k < n; ++k) {
         const float vx = seq.frames[k].sx * float(seq.mv_width), vy = seq.frames[k].sy * float(seq.mv_height);
         const bool reset = k == 0 || seq.frames[k].reset;
+        if (plan && plan->given)
+            for (const Step& s : plan->steps) {
+                if (s.frame != k) continue;
+                if (s.control == 4) now.auto_mask = s.value != 0;
+                else now.v[s.control] = (float)s.value;
+                CHECK(e_set && !e_set(bridge, &now));
+            }
         gpu.begin();
         tex.record_frame(inputs[k], motions[k]);
         if (e_rin(bridge, gpu.list.Get(), tex.color.Get(), motions[k].empty() ? nullptr : tex.mvec.Get(), seq.mv_width, seq.mv_height)) die(e_error());
@@ -810,6 +870,10 @@ int main(int argc, char** argv) {
         else if (a == "--intensity") o.intensity = (float)atof(next().c_str());
         else if (a == "--no-reference") o.reference = false;
         else if (a == "--model") o.model = true;
+        else if (a == "--controls") o.controls.parse(next());
+        else if (a == "--compact") o.compact.parse(next());
+        else if (a == "--direct") o.direct.parse(next());
+        else if (a == "--strict") o.strict = true;
         else if (a == "--onefile") o.onefile = true;
         else if (a == "--alone") o.alone = true;
         else if (a == "--abuse") o.abuse = true;
@@ -990,6 +1054,7 @@ int main(int argc, char** argv) {
 
     // ---- 4. create, as nr.rs `make` does: on an open list of the host's
     ParamMap params;
+    params.strict = o.strict;
     params.Set("CreationNodeMask", 1u);
     params.Set("VisibilityNodeMask", 1u);
     params.Set("Width", seq.width);
@@ -1050,7 +1115,11 @@ int main(int argc, char** argv) {
         float vx, vy;
         host_scale(k, &vx, &vy);
         const bool reset = i == 0 || seq.frames[k].reset;
-        set_evaluate(params, tex, vx, vy, reset, o.intensity, o.model);
+        set_evaluate(params, tex, vx, vy, reset, o.intensity, o.model, !o.controls.given);
+        if (i < n) {
+            o.controls.apply(params, i, true);
+            o.compact.apply(params, i, false);
+        }
         gpu.begin();
         tex.record_frame(inputs[k], motions[k]);
         if (queue_mode) {
@@ -1109,7 +1178,7 @@ int main(int argc, char** argv) {
     {
         float vx, vy;
         host_scale(0, &vx, &vy);
-        set_evaluate(params, tex, vx, vy, true, 0.0f, o.model);
+        set_evaluate(params, tex, vx, vy, true, 0.0f, o.model, !o.controls.given);
         if (queue_mode) params.Set("DLSSNR.Queue", (void*)gpu.queue.Get());
         gpu.begin();
         tex.record_frame(inputs[0], motions[0]);
@@ -1183,13 +1252,19 @@ int main(int argc, char** argv) {
         CHECK(engine);
         const std::string weights = !o.ref_weights.empty() ? o.ref_weights : folder_of(o.engine) + "\\model_dwconv.fp16";
         std::string error;
-        if (!direct_run(gpu, tex, seq, inputs, motions, engine, weights, o.intensity, o.model, ref_out, &error, nullptr)) {
+        if (!direct_run(gpu, tex, seq, inputs, motions, engine, weights, o.intensity, o.model, ref_out, &error, nullptr, &o.direct)) {
             fprintf(stderr, "reference engine: %s\n", error.c_str());
             die("nr_d3d12_create");
         }
     }
 
     // ---- 9. compare
+    {
+        unsigned long long hash = 14695981039346656037ull;   // FNV-1a
+        for (const auto& picture : dll_out)
+            for (const uint8_t b : picture) hash = (hash ^ b) * 1099511628211ull;
+        printf("RESULT hash of the DLL's %zu pictures: %016llx\n", n, hash);
+    }
     double worst_mse = 0, sum_mse = 0, game_mse = 0, change_mse = 0;
     int worst_max = 0;
     size_t worst_differing = 0, identical = 0, game_n = 0;

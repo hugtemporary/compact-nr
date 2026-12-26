@@ -1,6 +1,7 @@
 #include "common.h"
 #include <malloc.h>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -371,6 +372,20 @@ bool param_u32(const NVSDK_NGX_Parameter* p, const char* name, uint32_t* out) {
 }
 bool param_f32(const NVSDK_NGX_Parameter* p, const char* name, float* out) {
     return p && raw_f32(p, name, out);
+}
+Given param_number(const NVSDK_NGX_Parameter* p, const char* name, bool whole, float* out) {
+    if (!p) return GIVEN_NOT;
+    float f = 0;
+    // Asked first in both cases: a map that converts makes an ordinary integer out of a NaN.
+    const bool real = raw_f32(p, name, &f);
+    if (real && !std::isfinite(f)) return GIVEN_BAD;
+    if (real && !whole) { *out = f; return GIVEN_OK; }
+    int i = 0;
+    if (raw_i32(p, name, &i)) { *out = (float)i; return GIVEN_OK; }
+    uint32_t u = 0;
+    if (raw_u32(p, name, &u)) { *out = (float)u; return GIVEN_OK; }
+    if (real) { *out = std::trunc(f); return GIVEN_OK; }
+    return GIVEN_NOT;
 }
 void param_set_i32(NVSDK_NGX_Parameter* p, const char* name, int value) {
     if (!p) return;

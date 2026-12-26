@@ -14,6 +14,9 @@
 #            (nr_d3d12_create), and the refusal of before with NR_NGX_PASSTHROUGH=0.
 #   faults   NR_NGX_FAULT: the engine's creation or a frame made to fail, by an error, a C++ exception and an access
 #            violation, on both threads; an engine that never signals its fence; every export with wild arguments.
+#   controls the DLSSNR.* look controls (NR_NGX_CONTROLS): not acting without the switch; with it, the pictures of the
+#            engine told the same values directly, and of the same values as CompactNR.*. On out/nvngx_dlssnr.dll;
+#            controls_one: on the one-file DLL.
 #   path     what the DLL says it runs, for a host to read (CompactNR.Running, CompactNR.Path, CompactNR.HalfResolution):
 #            FP8, FP16, half resolution, and every rung of the engine's chain (NR_FALLBACK with the forced failures of
 #            NR_FAIL_AT): creation that falls to FP16 and to a copy, a frame that fails, frames that fail for good. With
@@ -188,6 +191,48 @@ model() {
     hold
 }
 
+# Every run is held to the engine driven directly with the values that ought to be in effect (--direct), bit for bit.
+controls() {   # <arguments that name the DLL>
+    TESTED="$*"   # split at spaces below: no folder with a space in it
+    said() {   # <name> <variables> <test host arguments...>
+        name=$1; ENVV=$2; shift 2
+        run "$name" "$T" $TESTED --engine "$ENGINE" --seq "$SEQ" --frames 12 "$@" --out "$OUT/$name"
+    }
+    ON="NR_NGX_CONTROLS=1"
+    LARP="Style=i1,Tone=f0.16,Structure=f0.26,Skin=f0.18,AutoMask=i1"   # LarpMoreBetter's types and values, another style
+    FLOATS="Style=f1,Tone=f0.16,Structure=f0.26,Skin=f0.18,AutoMask=f1"
+    said controls_off "" --mode queue --controls "0:$LARP"
+    said controls_off_zero "NR_NGX_CONTROLS=0" --mode queue --controls "0:$LARP"
+    said controls_on "$ON" --mode queue --controls "0:$LARP" --direct "0:$LARP"
+    said controls_as_compact "" --mode queue --controls none --compact "0:$FLOATS" --direct "0:$LARP"
+    said controls_on_list "$ON" --mode list --controls "0:$LARP" --direct "0:$LARP"
+    said controls_on_fp16 "$ON NR_FP16=1" --mode queue --controls "0:$LARP" --direct "0:$LARP"
+    said controls_vodka "$ON" --mode queue --strict --controls "0:Style=u0,Tone=f0,Structure=f1,Skin=f-1,AutoMask=u1" --direct "0:Style=f0,Tone=f0"
+    # Types: a map that refuses the wrong one, and one that converts.
+    said controls_strict_int "$ON" --mode queue --strict --controls "0:$LARP" --direct "0:$LARP"
+    said controls_strict_unsigned "$ON" --mode queue --strict --controls "0:Style=u1,Tone=u0,Structure=i2,Skin=i-1,AutoMask=u0" --direct "0:Style=f1,Tone=f0,Structure=f2,AutoMask=f0"
+    said controls_strict_float "$ON" --mode queue --strict --controls "0:$FLOATS" --direct "0:$LARP"
+    said controls_float "$ON" --mode queue --controls "0:$FLOATS" --direct "0:$LARP"
+    # CompactNR.* wins, one by one, with the switch and without it.
+    said controls_wins "$ON" --mode queue --controls "0:$LARP" --compact "0:Tone=f0.5,Skin=f1.5" --direct "0:$LARP,Tone=f0.5,Skin=f1.5"
+    said controls_wins_off "" --mode queue --controls "0:$LARP" --compact "0:Tone=f0.5" --direct "0:Tone=f0.5"
+    # Nothing sent, one sent, nothing usable sent, values outside the ranges.
+    said controls_absent "$ON" --mode queue --controls none
+    said controls_one "$ON" --mode queue --controls "0:Tone=f0.5" --direct "0:Tone=f0.5"
+    said controls_nan "$ON" --mode queue --controls "0:Style=fnan,Tone=fnan,Structure=finf,Skin=fnan,AutoMask=fnan"
+    said controls_range "$ON" --mode queue --controls "0:Style=i7,Tone=f-3,Structure=f9,Skin=f-0.5,AutoMask=i5;6:Style=i-4,Tone=f1e30,Structure=f-1,Skin=f99" \
+        --direct "0:Style=f2,Tone=f0,Structure=f2,Skin=f-1;6:Style=f0,Tone=f2,Structure=f0,Skin=f2"
+    # Changes while frames run, a control that goes away included: they act from their frame on.
+    STEPS="0:$LARP;4:Tone=f1,Style=i2;7:Skin=f-1,AutoMask=i0;9:Tone=x,AutoMask=x,Structure=f1.5"
+    SAME="0:$LARP;4:Tone=f1,Style=f2;7:Skin=f-1,AutoMask=f0;9:Tone=f1,AutoMask=f1,Structure=f1.5"
+    said controls_changes "$ON" --mode queue --controls "$STEPS" --direct "$SAME"
+    said controls_changes_list "$ON" --mode list --controls "$STEPS" --direct "$SAME"
+    said controls_changes_off "" --mode queue --controls "$STEPS"
+    hold
+    echo "--- pictures (one hash per run; runs told the same must agree, controls_off is the model as it is)"
+    for f in "$OUT"/controls_*.txt; do printf '%-28s %s\n' "$(basename "$f" .txt)" "$(sed -n 's/^RESULT hash.*: //p' "$f")"; done
+}
+
 fault() {   # <name> <NR_NGX_FAULT> <more variables> <test host arguments...>
     name=$1; spec=$2; more=$3; shift 3
     ENVV="NR_NGX_FAULT=$spec $more" run "$name" "$T" --onefile --dll "$ONE" --weights "$W" --engine "$ENGINE" --seq "$SEQ" --frames 12 "$@"
@@ -271,6 +316,8 @@ case "$WHAT" in
     two) two ;;
     one) one; alone; missing; path; faults ;;
     path) path ;;
+    controls) controls --dll "$TWO" ;;
+    controls_one) controls --onefile --dll "$ONE" --weights "$W" ;;
     one75)
         one; alone
         ENVV="" run one75_path "$T" --onefile --dll "$ONE" --weights "$W" --engine "$ENGINE" --seq "$SEQ" --frames 12 --mode queue --expect-path "$BEST"

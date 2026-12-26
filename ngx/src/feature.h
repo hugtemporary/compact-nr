@@ -11,6 +11,15 @@
 using Microsoft::WRL::ComPtr;
 class SelfTune;   // selftune.h: a search of the plan while frames run (NR_SELFTUNE)
 
+// The look controls of the original DLL as a host sends them. NR_NGX_CONTROLS=1: each one that is given, and whose
+// CompactNR.* counterpart is not, sets the engine's parameter, every frame. Otherwise they are only written to the log.
+struct HostControls {
+    enum { STYLE, TONE, STRUCTURE, SKIN, AUTO_MASK, COUNT };
+    uint32_t given = 0, bad = 0;   // one bit each: there; there and not finite (taken as not given)
+    uint32_t beaten = 0;           // given, and so is the CompactNR.* counterpart, which wins
+    float value[COUNT] = {};       // as sent
+};
+
 struct Inputs {
     ID3D12Resource* color = nullptr;
     ID3D12Resource* output = nullptr;
@@ -93,6 +102,8 @@ private:
     void watchdog_main();
     uint64_t marker_seen() const;
     void fail(const char* what);
+    void read_controls(const NVSDK_NGX_Parameter* params, uint32_t compact, Inputs& in);
+    void log_controls(const HostControls& now, bool act, const ModelParams& model);
     void read_path();   // asks the engine which path it runs; on the thread that enqueues
 
     const EngineApi* api = nullptr;
@@ -135,6 +146,9 @@ private:
     std::atomic<bool> stop{false};
     int mode = 0;  // 0 undecided, 1 list (one frame late), 2 queue (same frame)
     bool said_first = false, said_format = false, said_stale = false, said_model = false, said_pass = false;
+    HostControls logged_controls;      // log_controls' alone
+    double logged_controls_ms = 0;
+    int logged_controls_lines = 0;
     uint64_t done_jobs = 0, dropped = 0, shown_fresh = 0, shown_passthrough = 0;
     double job_ms_sum = 0;
 
