@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include "log.cuh"
+#include "builtin_plan.cuh"
 #ifdef _WIN32
 // By hand, as in log.cuh. version.dll is loaded only when a plan names a driver.
 extern "C" __declspec(dllimport) void* __stdcall LoadLibraryA(const char* name);
@@ -147,8 +148,9 @@ inline std::string trimmed(const std::string& s) {
 class Plan {
 public:
     // Reads `given` when there is one (a plan in memory; an empty text is a plan that sets nothing), else the file, if there is one.
-    // `card`, `sms`: the device's name and SM count; width, height: the engine's output size.
-    void load(const char* card, int sms, unsigned width, unsigned height, const char* given = nullptr) {
+    // `card`, `sms`, `capability`: the device's name, SM count and compute capability (75: 7.5); width, height: the engine's output size.
+    // Neither a text nor a file, and no NR_PLAN=0: the built-in lines of the card's family (builtin_plan.cuh), if it has any.
+    void load(const char* card, int sms, unsigned width, unsigned height, const char* given = nullptr, int capability = 0) {
         entries_.clear(); choices_.clear(); refused_.clear(); file_.clear(); skipped_.clear();
         if (given) {
             file_ = "(in memory)";
@@ -171,7 +173,16 @@ public:
         file_ = named && *named ? named : "compact_nr.plan";
         f = std::fopen(file_.c_str(), "rb");
 #endif
-        if (!f) { file_.clear(); return; }
+        if (!f) {
+            file_.clear();
+            const int assumed = capability ? assumed_sms() : 0;
+            if (assumed) sms = assumed;
+            const std::string lines = builtin_plan(assumed ? 75 : capability, sms, width, height);
+            if (lines.empty()) return;
+            file_ = "(built in for " + std::to_string(sms) + " SMs of 7.5, not measured on this family)";
+            parse(lines, card, sms, width, height);
+            return;
+        }
         std::string text;
         char buffer[4096];
         for (size_t n; text.size() < (size_t(1) << 20) && (n = std::fread(buffer, 1, sizeof buffer, f)) > 0;) text.append(buffer, n);

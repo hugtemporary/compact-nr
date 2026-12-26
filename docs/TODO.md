@@ -48,7 +48,7 @@ It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ra
 
 - **A Turing card**: this engine's FP16 path against nr-dropin's and the bar of about 8 ms (§D30, §O22); which stages go
   onto nr-dropin's kernels there (§D33, §D38; first `NR_PTX=12`, §O27); launch geometry for many SMs (§D40);
-  the tuners on the card they were made for (§D35). How to read the tester's files: `reports/merge/handoff.md`, section 6.
+  the tuners on the card they were made for (§D35); the built-in plan against `NR_PLAN=0` (NATIVE §N17; `card.py` runs with `NR_PLAN=0`, its run `tuned` without). How to read the tester's files: `reports/merge/handoff.md`, section 6.
 - **An RTX 30**: an RTX 3060 ran the quick card test (15.5 ms, NATIVE §N20). To ask of it: `python card_test.py` without
   `--quick` (variants and tuner), and the game. **An RTX 40**: never run. The kit: `native/out/kit_cards.zip`
   (`sh tools/make_kit.sh --cards`; NATIVE §N16), also the folder `card-test` of the pre-release's package.

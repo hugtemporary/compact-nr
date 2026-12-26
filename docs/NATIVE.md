@@ -61,7 +61,7 @@ SHA-256 in the script) and applies `native/patches/engine.patch`, which carries 
 | `onepass32_f16.cuh`, `mid16.cuh`, `global16.cuh` | ours | V2: `onepass32_h`, `features_h`, `features_h16`; `window_pair16`, `dw16`; `global_dense_h`, `global_attention_h` |
 | `flow.cuh` | ours | The frame's graph in bands of rows (§N15, §N13) |
 | `ptx.cuh`, `ptx32.cuh`, `ptx8.cuh` | ours | nr-dropin's kernels loaded as PTX text and launched in the graph (§N17, §N18) |
-| `plan.cuh` | ours | The plan file `compact_nr.plan` (§N17) |
+| `plan.cuh`, `builtin_plan.cuh` | ours | The plan file; built-in lines (§N17) |
 | `options.cuh`, `fallback.cuh`, `halfres.cuh`, `selftest.cuh` | ours | Forced failures (`NR_FAIL_AT`), the fallback chain, half resolution, `nr_self_test` (§N17) |
 | `embed.cuh` | ours | The model inside the DLL: resources `NR_MODEL`, `NR_QCAL`, `NR_GCAL`, read when no weight file is at the path given (§N11, §N17) |
 | `log.cuh`, `nodes.cuh`, `gdiag.cuh` | ours | The log file (§N14); the node timer (`NR_NODES`); diagnostics of the global stage (`NR_GDIAG`) |
@@ -668,7 +668,9 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
   variant of nr-dropin with another warp count (the launch takes its grid from the variant's block size; every warp
   count 4, 8, 12, 16 gives the default's bytes).
 - **A plan cannot change the picture** (DECISIONS §D35). What it took and what it refused is on the log's
-  `switches:` line. No file: the engine as it is without one.
+  `switches:` line. No file: the defaults, or the next line.
+- **Built-in plan for the RTX 20** (`builtin_plan.cuh`; DECISIONS §D45, step 1), without a file or `NR_PLAN=0`: `NR_G16_CUT` and `NR_V2_ROWS=8` by SM count and
+  size (720p, 1080p, 1440p). **Not measured on this family**: computed (`tools/turing/plan.py`), timed on the stand-in ([note](measurements/2026-12-27.md)).
 - Rules: a switch goes into `plan.cuh`'s list `allowed` only if every value in its range gives the same output bit
   for bit; it is then read through `plan_.env()`. Whoever changes the meaning, default or range of a switch of
   `allowed`, or the names of the embedded variants, changes `plan_build`.
@@ -677,8 +679,7 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
 - **Tuners.** `tools/tune_engine.py` races the settings of the list against the default on paced frames, bytes first, and writes a plan only when
   data that selected nothing pass its rule (its head). `tools/ptx/tune_ptx.py` tunes nr-dropin's kernels from a pack of candidate texts that
   `tools/ptx/candidates.py` makes. Both need only Python's standard library and the display driver; `tools/tune_card.py` runs both on a tester's machine.
-- Machine A, joined engine, 2026-12-26 (`docs/reports/round5/tune-run.md`), same bytes. 1080p: V1 and `m16n8k16` have no setting that passes the rule; SM75 on A gains 0.13 ms with
-  `NR_V2_ROWS=8`, `NR_V2_ROWS_CTAS=1`. 1280×720: `m16n8k16` gains 0.11 ms with `NR_V2_ROWS=12`. **No plan ships**: machine A runs V1.
+- **No plan file ships**: on machine A no setting passes the rule at 1080p (`docs/reports/round5/tune-run.md`).
 - **The DLL tunes itself** (DECISIONS §D45, step 2): a prototype, off (`NR_SELFTUNE=1`, `ngx/src/selftune.h`). A second engine beside the running one
   (0.4 GB more at 1080p on FP8) is checked and timed on one frame in eight. Two pictures come late at each creation; never run in a game (`reports/round5/selftune.md`).
 
@@ -770,12 +771,10 @@ variant helps `NR_PTX8=1`.
 | `NR_V2_ROWS` | mask, 8 = 512 channels, 4 = 256 | a window block as `window_front16` + `window_back16`, whose CTAs own row tiles, not windows: any number of CTAs |
 | `NR_V2_ROWS_CTAS=a:b` | 0 to 64, 0 = automatic | CTAs per SM of those kernels at 512 and 256 channels |
 
-The lists are separated by `:`. Written for a card the default launches do not fill: on 68 SMs `global_jobs` finds no table for contract and
-project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs. On machine A (26 SMs) none of them gains at 1080p
-(`NR_V2_ROWS=12` +0.2 ms on `m16n8k16`, +0.1 on the SM75-only DLL; the others 0 to +0.2; `integ2.md`).
+The lists are separated by `:`. For a card the default launches do not fill: on 68 SMs `global_jobs` finds no table for contract and
+project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs. On machine A (26 SMs) none gains at 1080p (0 to +0.2 ms; `integ2.md`).
 
-The plan may set all of them; `tune_engine.py` searches three; the kit times seven settings (`cut2`, `cut3`, `cut4`,
-`att11`, `att12`, `tiles8`, `tiles12`). They are run-time switches, not a new default (DECISIONS §D40).
+The plan may set all of them; `tune_engine.py` searches three. Defaults on the RTX 20 only (§N17; DECISIONS §D40).
 
 ### Rules for whoever changes the engine now (beside those of §N13, §N15 and §N17)
 
@@ -806,7 +805,8 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_GLOBAL_CALIB=path` | `<weights>.gcal` when it exists | The global blocks' calibration | §N11 |
 | `NR_GLOBAL_CALIB_OUT=path` with `NR_STATS=1` | off | Write a `.gcal` | §N11 |
 | `NR_LOG=<file>`, `NR_LOG=0` | `compact_nr.log` beside the DLL | The log file, or none | §N14 |
-| `NR_PLAN=<file>`, `NR_PLAN=0` | `compact_nr.plan` beside the DLL | The plan file, or none | §N17 |
+| `NR_PLAN=<file>`, `NR_PLAN=0` | `compact_nr.plan` beside the DLL; else an RTX 20's built-in lines | The plan file, or neither | §N17 |
+| `NR_PLAN_SMS=<n>` | off | Development: the launches of an RTX 20 with n SMs | §N17 |
 | `NR_NARROW=<file>`, `NR_NARROW=0` | `<weights>.narrow` when it exists | **Another network**: the ends in 16 channels, V1 and V2; or never. `NR_NARROW_BAND=<rows>`: rows per CTA | §N21 |
 | `NR_SELFTUNE=1` | off | NGX layer: the search of a plan while frames run; `NR_SELFTUNE_STORE=<folder>`; `_DEFAULT`, `_MARGIN_MB`, `_PAIRS`, `_PLANS`, `_WAIT`: `ngx/src/selftune.cpp` | §N17 |
 | `NR_PADDING=small` | off | Working size rounded up to 64 both ways; changes the picture a little | §N16 |
@@ -970,6 +970,5 @@ Reports: `docs/reports/round5/integ.md` first. **With no switch and no `.narrow`
   network, as close to PyTorch as the default (max 1 code, 4.24e-7 against 4.29e-7). −0.27 to −0.35 ms on `m16n8k16`, −0.50 to −0.58 on SM75 on A. The first thing to time on a Turing card.
 - **`NR_PADDING=small`** (§N16). −0.15 to −0.21 ms on V1 (one run −0.08), −0.25 to −0.32 on `m16n8k16`, −0.28 to −0.48 on SM75 on A. Gate WORSE on V1: seq-004102 ×1.15 and 0.4 codes darker, the six photographs ×1.07.
 
-**For a Turing card.** `NR_V2_WIDE` and `NR_V2_ROWS` (§N18) give the default's bytes with more CTAs on a 64 KB SM. `tools/turing/` holds every kernel of an SM75-only DLL to a
-Turing SM's CTAs on a newer card; it puts `NR_PTX=12` first (−0.9 ms of 8 at 1216×704) and `NR_V2_ROWS` first among the bit-identical switches (−0.2 to −0.4). It does not reproduce the tester's
-comparison with nr-dropin: it only orders the kit's runs.
+**For a Turing card.** `tools/turing/` holds every kernel of an SM75-only DLL to a Turing SM's CTAs on a newer card; it puts `NR_PTX=12` first (−0.9 ms of 8 at 1216×704).
+Among the bit-identical switches `NR_G16_CUT` and `NR_V2_ROWS` gain there (the built-in plan, §N17), `NR_V2_WIDE` does not. It does not reproduce the tester's comparison with nr-dropin.
