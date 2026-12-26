@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
                 if (lift || k.kind == flow::POOL) rows(ptr(2), (lift ? 32ll : 64ll) * (w / 2), y0 / 2, (y1 + 1) / 2, h / 2, true, "pooled");
             } else {
                 // onepass32_h: src, dst, pooled, width, height, band, Block32H, Merge32, order, Compose32.
-                const std::vector<int> t = flow::integers(k.name, "onepass32_h");
+                const std::vector<int> t = flow::integers(k.name, k.name.find("onepass32_i") != std::string::npos ? "onepass32_i" : "onepass32_h");
                 const int w = num(3), h = num(4), band = num(5), order = num(8);
                 const long long y0 = order >> 8, bands = r.grid / k.params.gridDimX, y1 = std::min<long long>(h, y0 + bands * band);
                 const bool lift = k.kind == flow::LIFT, head = k.kind == flow::HEAD, edge = t.size() == 5 && t[4];

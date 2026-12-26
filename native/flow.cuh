@@ -19,7 +19,7 @@
 //   duo32_e4                     `start`, `rows`, `jobs` and `round` (duo32.cuh; two blocks in one: POOL or MERGE with a reach of two rows)
 // The FP16 path (V2; merge with nr-dropin, track t8) has the same shape and the same arguments in other places:
 //   features_h16, compose4, dw16  `start`
-//   onepass32_h                   `order` >> 8 and `band`; with EDGE its MODE 1 is HEAD and COMPOSE in one, as last32_e4
+//   onepass32_h, onepass32_i      `order` >> 8 and `band`; with EDGE its MODE 1 is HEAD and COMPOSE in one, as last32_e4
 //   window_pair16                 the grid's `top`, and its `scratch` moved on by the windows in front of the band (a window's
 //                                 private tiles are found by the CTA's index)
 //   window_front16, window_back16 the same, and `tiles` (four a window of the band) with as many CTAs per row tile as the
@@ -276,7 +276,7 @@ inline Kernel read(CUgraphNode node, const std::vector<Signature>& signatures) {
         k.width = k.arg<int>(3);
         k.height = k.arg<int>(4);
         k.rows = std::min<int>(k.height, k.params.gridDimY * k.arg<int>(5));
-    } else if (key == "onepass32_h" && t.size() == 5 && (t[0] == 4 || t[0] == 8) && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
+    } else if ((key == "onepass32_h" || key == "onepass32_i") && t.size() == 5 && (t[0] == 4 || t[0] == 8) && shaped({{3, 4}, {4, 4}, {5, 4}, {8, 4}}, 10)) {
         // V2. MODE is the second template argument. With EDGE the head kernel composes too (Compose32::slot is set): HEAD and
         // COMPOSE in one, as last32_e4; the lift kernel only reads the frame slot's constants.
         const bool merge = k.arg<void*>(7) != nullptr;   // Merge32::low

@@ -1,8 +1,8 @@
 // The INT8 path's host side (int8.cuh; included in the body of Engine). NR_INT8, a mask of the stages whose products run on s8 operands
 // where the FP16 path runs m16n8k16 (sm_80 and newer): 1 the global blocks, 2, 4, 8, 16 the levels of 512, 256, 128 and 64 channels, 32 the
-// four half-resolution blocks, 64 `first` and `last`. It needs the scales of <weights>.i8cal (NR_I8CAL=<file> another one): without
+// half-resolution blocks but encoder.0.1, 64 `first` and `last` (onepass32_i8.cuh). It needs the scales of <weights>.i8cal (NR_I8CAL=<file> another one): without
 // them, or on the FP8 path or an sm_75 image, every stage stays FP16 and the log says so. A stage outside the mask runs the FP16 kernels.
-    static constexpr int i8_stages = 31;   // the stages that have kernels
+    static constexpr int i8_stages = 127;   // the stages that have kernels
 
     void int8_setup(const wchar_t* weights) {
         int asked = 0;
@@ -24,6 +24,7 @@
         }
         if (!why.empty()) { nrlog::line("WARNING: NR_INT8=%d not used, every stage in FP16: %s", asked, why.c_str()); return; }
         int8_ = asked & i8_stages;
+        if ((int8_ & 64) && !half_) edge16_ = 3;   // `first` and `last` exist in this form only (int8_32_host.cuh): the same picture whatever NR_V2_EDGE says
         // NR_I8_SHAPE=e:c:q:p, launch shapes of the global products (i8_dense): 0 to 6. Same bytes whatever the shape.
         if (const char* v = plan_.env("NR_I8_SHAPE")) std::sscanf(v, "%d:%d:%d:%d", &i8_shape_[0], &i8_shape_[1], &i8_shape_[2], &i8_shape_[3]);
     }
