@@ -6,7 +6,7 @@ For every product of the network, the step of each input channel of its s8 activ
 largest value the channel took on the calibration frames (frames.py, floating-point network) times ROOM, over 127. The room is for
 pictures unlike them: on the two in-game sequences of the gate, clipping at the peak or below it made nearly all of the error of the
 global blocks (MSE 4.6e-5 at 1 times the peak, 5.3e-6 at 3 times; docs/measurements/2026-12-27.md), the coarser step next to none.
-"512=2,32 full=1" on the command line: other rooms for these stages (names: `stage` of the probe).
+"512=2,32 full=1" on the command line: other rooms for these stages (names: `stage` of the probe, or the ones ROOM adds).
 Only scales are calibrated. The weights are not in the file: the engine rounds the ones it loads, so the file belongs to a
 network and not to one rounding of it. Windows of 960x576 at native scale, one frame, no history, as the probe
 tools/probes/int8_error.py, whose table says what the picture loses. Takes the card's lock itself, in holds of 30 s.
@@ -27,7 +27,8 @@ import emu
 import frames
 from int8_error import Int8, stage
 
-ROOM = {"1024": 3.0, "512": 2.0, "256": 2.0, "128": 2.0, "64": 2.0, "32 half": 2.0, "32 full": 2.0, "resample": 2.0, "ends": 2.0}
+ROOM = {"1024": 3.0, "512": 2.0, "256": 2.0, "128": 2.0, "64": 1.4, "32 half": 2.0, "32 full": 2.0, "resample": 2.0, "ends": 2.0,
+        "down.0.weight": 1.2}   # one product: the 64-channel level's pooled operand, whose rounding (not clipping) makes that level's error
 
 
 @torch.no_grad()
@@ -64,7 +65,7 @@ def main():
     body = bytearray(b"CNRI8C1\0" + struct.pack("<I", len(peaks)))
     for key, peak in sorted(peaks.items()):
         table = key.endswith(".weights")                                  # attention weights end at 1: no room
-        step, name = peak.cpu() * (1 / 255 if table else room[stage(key)] / 127), key.encode()
+        step, name = peak.cpu() * (1 / 255 if table else room.get(key, room[stage(key)]) / 127), key.encode()
         body += struct.pack("<I", len(name)) + name + struct.pack("<I", step.numel()) + step.numpy().astype("<f4").tobytes()
     out.write_bytes(body)
     print(f"{out.name}: {len(peaks)} operands, {len(body)} bytes, {len(crops)} frames")
