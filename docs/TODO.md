@@ -1,0 +1,68 @@
+# What is left
+
+Work that is decided or waiting, with the place that holds the detail. An item that is done leaves this file; its
+result goes to the owning document and the ledger. Decisions: [DECISIONS.md](DECISIONS.md).
+
+## Order of work (DECISIONS §D54)
+
+1. **The weights**: the one we ship or `checkpoint_0000750`, trained further from it (MODEL §M7), first in the user's blind duels
+   and calibrated for FP8 (ledger, 2026-12-26). Waits for the votes of several people on both in FP8:
+   `python tools/params/duel.py tally native/out/weights_cmp/share <votes>`.
+2. **The five settings** (§D55) on those weights, with the user: sheets of style × local tone × structure, then blind
+   pairs. Gives the default preset (§D47).
+3. **QAT** at that preset: first the calibration as §Q4 has it (history, three sizes), then training for this engine's
+   rounding (§D29, §D49), judged on both paths and by eye: the user preferred FP8's texture to FP16's; then the 16-channel network (§D46, §O20).
+4. **AMD**, in the background from now on, on the branch `amd`: Vulkan, FP16 first (KERNELS §K8, §D26). Testers are expected.
+
+## The loader (INTEGRATION §I20, DECISIONS §D50, §D52)
+
+It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test1`, for that host only. Left:
+
+- Reading the reports that testers send.
+- A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
+  (ledger, 2026-12-25). The user remembers the same in LarpMoreBetter without anything of ours: the host's, not to be looked
+  for here. Not measured without the loader (`run.ps1 -NoMods`); the testers' notice says to restart.
+- Vectors from FSR and XeSS (`ffxDispatch`, `xessD3D12Execute`), for a host or a card without DLSS; HDR10 output.
+- One file: the loader linked into the network's DLL, so that a single one goes into `mods` (§D41, §D53).
+- A mouse and a gamepad on the panel. A second host: Vodka loads a `mods` folder too.
+- Why frame generation generates in some runs and not in others on machine A (§I11).
+
+## To build (decided)
+
+| What | Where it is decided | Notes |
+|---|---|---|
+| One retry after a failed frame in the NGX layer, then pass-through for the session | DECISIONS §D42 | `ngx/src`; the fault tests of `ngx/run_tests.sh` |
+| Default intensity 1.25 in the DLL itself | §D47 | the loader sets it; the `.qcal`, the gate and the examples at that intensity |
+| The 16-channel network in the merged engine, off unless a `.narrow` file lies beside the weights | §D46, §O20 | sources of the port of 2026-12-24 in `swarm/r4/narrow/native/` (local); the refit's caches in `swarm/r4/prune/work/` (local) |
+| Plans per card family inside the DLL, chosen at creation | §D45, step 1 | presupposed from SM count and architecture until a card of the family has measured; say so in the plan |
+| A search of the plan inside the DLL on the player's card | §D45, step 2 | no visible stall; defaults until a candidate wins beyond the noise in both orders; kept per card, driver and build |
+| The hosts show whether the network runs and on which path | INTEGRATION §I19 | `CompactNR.Running`, `CompactNR.Path` are written by the layer; no host reads them |
+| The release of the feature in a game | INTEGRATION §I19 | both sessions of 2026-12-25 ended on the host's timeout, without `ReleaseFeature` or `Shutdown1` |
+
+## Waiting for the user
+
+- Sending `native/out/kit_rtx20.zip` to the tester with the RTX 2080 Ti, when he is available (§O22).
+
+## Waiting for hardware
+
+- **A Turing card**: this engine's FP16 path against nr-dropin's and the bar of about 8 ms (§D30, §O22); which stages go
+  onto nr-dropin's kernels there (§D33, §D38); its kernels in the bands (§O27); launch geometry for many SMs (§D40);
+  the tuners on the card they were made for (§D35). How to read the tester's files: `reports/merge/handoff.md`, section 6.
+- **An RTX 30**: an RTX 3060 ran the quick card test (15.5 ms, NATIVE §N20). To ask of it: `python card_test.py` without
+  `--quick` (variants and tuner), and the game. **An RTX 40**: never run. The kit: `native/out/kit_cards.zip`
+  (`sh tools/make_kit.sh --cards`; NATIVE §N16), also the folder `card-test` of the pre-release's package.
+- **AMD cards**, one per generation (§D26, §O13).
+
+## Open questions
+
+§O5 (what a host's 0 to 1 intensity means on our 0 to 2 scale) and §O18 (same-frame output where the host gives a
+command list), both for a host that makes the NGX calls itself; the loader has neither problem.
+
+## Not started
+
+- Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).
+- `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
+  has no recorded hashes for the merged weights.
+
+- INT8 on the V2 path.
+- Track the V1 race checker (`verify.cpp`, NATIVE §N15; local copy in `swarm/r4/narrow/probe/`).

@@ -1,0 +1,13 @@
+# A still camera over the canal under the bridge (the user's place "canal-pont"), 1.4 m above the water: toward
+# the bridge (the user's view of their second report) and toward the Lexicon Center. 12 s each, noon, fixed weather.
+route compactnr-canal
+start 20
+settle 8
+zone canal-bridge 12
+clock 0 12
+weather 0 1632247697
+p 0 -885.8 -752.83 1.4 -8 90
+p 12 -885.8 -752.83 1.4 -8 90
+zone canal-lexicon 12
+p 0 -885.8 -752.83 1.4 -8 0
+p 12 -885.8 -752.83 1.4 -8 0

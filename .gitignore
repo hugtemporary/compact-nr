@@ -1,0 +1,73 @@
+# ---- Never in git (docs/CONVENTIONS.md C2): weights, datasets, NVIDIA binaries, anything of the game ----------
+weights/
+model/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.fp16
+*.qcal
+*.gcal
+*.npz
+*.npy
+pair_*/
+*.zip
+nvngx_*.dll
+*.rgba
+*.mv
+
+# ---- The model author's material: bring your own (README.md, "What you have to bring") ------------------------
+Context.txt
+message*.txt
+autotune*.txt
+tools/reference/
+# The author's engine files. tools/engine_patch.py puts them into native/ from the author's archive and applies
+# native/patches/engine.patch. Everything else in native/ is this project's and is tracked.
+native/README.md
+native/attention.cuh
+native/build.ps1
+native/compare.py
+native/compile.cmd
+native/engine.cu
+native/export.py
+native/fused32.cuh
+native/int8_32.cuh
+native/kernels.cuh
+native/nr.h
+native/smoke.py
+native/vodka_bridge.cpp
+native/vodka_bridge.h
+native/.gitignore
+
+# ---- External checkouts and build output --------------------------------------------------------------------
+third_party/
+native/out/
+native/build/
+ngx/out/
+build/
+*.dll
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.res
+*.spv
+*.ptx
+
+# ---- Local ---------------------------------------------------------------------------------------------------
+CLAUDE.md
+# The settings file tools\play.ps1 starts the game with (it names the game's folder).
+local/
+.claude/
+.venv/
+__pycache__/
+*.pyc
+logs/
+*.log
+tools/gpu.lock/
+swarm/
+tools/gpu.queue/
+
+# The loader's build output, its test runs and what it writes beside itself
+loader/out/

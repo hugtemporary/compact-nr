@@ -1,0 +1,7 @@
+# Python 3.11. Only numpy is needed to run and time the engine (native/smoke.py, tools/bench/ab.py).
+numpy>=2.0
+pillow>=10
+# The PyTorch reference, the replay's torch path and the calibration tools need PyTorch with CUDA.
+# Install it from the PyTorch index that matches your CUDA runtime, for example:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu130
+torch>=2.5

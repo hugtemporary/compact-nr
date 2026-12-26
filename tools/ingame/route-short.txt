@@ -1,0 +1,15 @@
+# Two zones cut from larp-universalbenchmark's virage-reference route (tools\routes\virage-reference.json):
+# the first 40 s of "island-road" and of "downtown", at the route's own speed, at 12:00 with the route's weather.
+route compactnr-short
+start 20
+settle 8
+zone island-road 40
+clock 0 12
+weather 0 1632247697
+p 0 -6322.322 -6898.066 17.42 -0.078 -103.868
+p 40 -6128.151 -6946.001 17.147 -0.078 -103.868
+zone downtown 40
+clock 0 12
+weather 0 1632247697
+p 0 -765.245 -810.482 15.82 0 -10.6
+p 40 -728.455 -613.895 15.82 0 -10.6

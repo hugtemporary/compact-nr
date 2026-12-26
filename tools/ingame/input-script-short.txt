@@ -1,0 +1,20 @@
+# Presses A through the title's menus into the world, then stops (the player is left alone after 62 s).
+8.0s press A
+11.0s press A
+14.0s press A
+17.0s press A
+20.0s press A
+23.0s press A
+26.0s press A
+29.0s press A
+32.0s press A
+35.0s press A
+38.0s press A
+41.0s press A
+44.0s press A
+47.0s press A
+50.0s press A
+53.0s press A
+56.0s press A
+59.0s press A
+62.0s press A

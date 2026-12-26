@@ -1,0 +1,7 @@
+# weights .qcal .gcal (SHA-256, first 16) | size, frames, switches, path, compute capability | hash | note
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches none, V1, FP8 E4M3 (m16n8k32), compute capability 12.0 | ca7e5cc8d60991a6 | recorded 2026-12-24
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches none, V2, FP16 (m16n8k16), compute capability 12.0 | ba536021f731decc | recorded 2026-12-24
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches NR_RESOLUTION=half, V1, FP8 E4M3 (m16n8k32), network at half resolution, compute capability 12.0 | 71ee5e987de0ef37 | recorded 2026-12-24
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches NR_RESOLUTION=half, V2, FP16 (m16n8k16), network at half resolution, compute capability 12.0 | ef2ce2185271e364 | recorded 2026-12-24
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches NR_PADDING=small, V1, FP8 E4M3 (m16n8k32), compute capability 12.0 | 0858112ca7d68d10 | recorded 2026-12-24
+7b1f93cf9d1bdd82 14cdfb4d01b3a965 f7f45b4ab6bd4feb | 1920x1080 8 frames, switches NR_PADDING=small, V2, FP16 (m16n8k16), compute capability 12.0 | 8210a179ff4fd6fa | recorded 2026-12-24

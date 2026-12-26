@@ -1,0 +1,62 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Duels à l'aveugle</title>
+<style>
+body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+header,footer{display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;padding:8px 12px;background:#1b1b1b}
+button{background:#2b2b2b;color:#eee;border:1px solid #666;border-radius:4px;padding:8px 14px;font:inherit;cursor:pointer}
+button:hover,button:focus-visible{background:#444}button:disabled{opacity:.4;cursor:default}
+#v{position:relative;flex:1;overflow:hidden;cursor:col-resize;min-height:0;touch-action:none;user-select:none}
+#v img{position:absolute;left:50%;top:50%;width:var(--w);height:var(--h);transform:translate(calc(-50% + var(--x,0px)),calc(-50% + var(--y,0px)))}
+#line{position:absolute;top:0;bottom:0;width:2px;background:#fd0;pointer-events:none}
+.tag{position:absolute;top:8px;padding:3px 9px;background:#000a;pointer-events:none}
+#intro{max-width:640px;margin:auto;padding:20px;line-height:1.5}[hidden]{display:none!important}input{background:#2a2a2a;color:#eee;border:1px solid #666;padding:7px;font:inherit}
+#end{display:none;overflow:auto;padding:20px;max-width:900px;margin:auto}table{border-collapse:collapse;margin:8px 0 20px}td,th{border:1px solid #444;padding:5px 10px;text-align:left}
+textarea{width:100%;height:90px;background:#1b1b1b;color:#ddd}
+</style>
+<header><b id="q"></b><span id="n"></span><button id="lang" hidden></button></header>
+<div id="intro" hidden><h2 data-t="hello"></h2><p data-t="how"></p><p data-t="keys"></p><p><label><span data-t="who"></span> <input id="who" maxlength="40"></label></p><p><button id="go" data-t="start"></button></p></div>
+<div id="v"><img id="R" alt="image de droite"><img id="L" alt="image de gauche"><img id="I" alt="image du jeu" hidden><span id="line"></span>
+<span class="tag" style="left:8px" id="tl"></span><span class="tag" style="right:8px" id="tr"></span></div>
+<footer><button data-v="l" data-t="left"></button><button data-v="0" data-t="none"></button><button data-v="r" data-t="right"></button>
+<button id="game" data-t="game"></button><button id="back" data-t="undo"></button><span data-t="help"></span></footer>
+<div id="end"></div>
+<script>
+const D=/*DATA*/null,$=i=>document.getElementById(i),KEY="duel:"+D.title+":"+D.duels.length;
+const TXT={fr:{hello:"Quelle image préfères-tu ?",how:"Deux versions de la même image de jeu, séparées par une ligne que tu déplaces à la souris ou au doigt. Choisis celle que tu préfères, à l'instinct. Certains écarts sont fins, et il n'y en a parfois aucun : « pas de différence » est une vraie réponse. Compte une dizaine de minutes ; tu peux fermer la page et reprendre plus tard.",keys:"Un grand écran vaut mieux qu'un téléphone. Coupe les filtres de couleur (mode nuit, True Tone).",who:"Ton nom ou pseudo :",start:"Commencer",left:"1 · Gauche",none:"0 · Pas de différence",right:"2 · Droite",game:"Image d'origine (maintenir)",undo:"Annuler le dernier vote",help:"Clavier : 1, 0, 2 ; Espace : image d'origine ; Z : zoom ×2.",l:"Gauche",r:"Droite",orig:"Image d'origine",result:"Résultat",thanks:"Merci !",send:"Enregistre tes votes et renvoie le fichier à la personne qui t'a donné cette page.",save:"Enregistrer les votes",copy:"Ou copie ce texte :",again:"Tout recommencer",sure:"Effacer tous les votes ?",other:"English"},
+en:{hello:"Which picture do you prefer?",how:"Two versions of the same game picture, split by a line you move with the mouse or a finger. Pick the one you like better, by instinct. Some differences are subtle and sometimes there is none: \"no difference\" is a real answer. It takes about ten minutes; you can close the page and come back.",keys:"A large screen is better than a phone. Turn off colour filters (night mode, True Tone).",who:"Your name or nickname:",start:"Start",left:"1 · Left",none:"0 · No difference",right:"2 · Right",game:"Original picture (hold)",undo:"Undo last vote",help:"Keys: 1, 0, 2; Space: original picture; Z: zoom ×2.",l:"Left",r:"Right",orig:"Original picture",result:"Result",thanks:"Thank you!",send:"Save your votes and send the file back to the person who gave you this page.",save:"Save the votes",copy:"Or copy this text:",again:"Start over",sure:"Erase all votes?",other:"Français"}};
+let lang=/^fr/i.test(navigator.language)||!D.share?"fr":"en";const tr=k=>TXT[lang][k];
+function words(){document.documentElement.lang=lang;document.querySelectorAll("[data-t]").forEach(e=>e.textContent=tr(e.dataset.t));$("tl").textContent=tr("l");$("tr").textContent=tr("r");$("lang").textContent=tr("other");$("lang").hidden=!D.share}
+let S=JSON.parse(localStorage.getItem(KEY)||"null"),x=.5,zoom=1,t0=0;
+if(!S){const o=D.duels.map((d,i)=>[i,Math.random()<.5,(d.round||0)+Math.random()*.99]).sort((a,b)=>a[2]-b[2]);S={order:o.map(e=>[e[0],e[1]]),votes:[]}}
+const keep=()=>localStorage.setItem(KEY,JSON.stringify(S)),urls={},src=n=>{if(!D.share)return`img/${n}.jpg`;if(!urls[n]){const s=atob($(n).textContent),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);urls[n]=URL.createObjectURL(new Blob([b],{type:"image/avif"}))}return urls[n]};
+function size(m){const r=$("v").getBoundingClientRect(),f=Math.min(r.width/1920,r.height/1080),s=$("v").style;s.setProperty("--w",1920*f*zoom+"px");s.setProperty("--h",1080*f*zoom+"px");
+ s.setProperty("--x",(m&&zoom>1?(r.width/2-m.x)*(zoom-1):0)+"px");s.setProperty("--y",(m&&zoom>1?(r.height/2-m.y)*(zoom-1):0)+"px")}
+function line(){const r=$("v").getBoundingClientRect(),i=$("L").getBoundingClientRect(),c=r.left+x*r.width;$("line").style.left=x*r.width+"px";$("L").style.clipPath=`inset(0 ${Math.max(0,i.right-c)}px 0 0)`}
+function show(){if(D.share&&!S.voter)return intro();$("intro").hidden=true;for(const e of[$("v"),document.querySelector("footer")])e.hidden=false;words();const k=S.votes.length;if(k>=S.order.length)return end();const [i,f]=S.order[k],d=D.duels[i];$("q").textContent=D.share?tr("hello"):D.rounds[d.round].question;$("n").textContent=`${k+1} / ${S.order.length}`;
+ $("L").src=src(f?d.ib:d.ia);$("R").src=src(f?d.ia:d.ib);$("I").src=src(d.input);$("I").hidden=true;x=.5;zoom=1;size();line();t0=Date.now();$("back").disabled=!k;
+ const n=S.order[k+1];if(n)for(const p of["ia","ib","input"])new Image().src=src(D.duels[n[0]][p])}
+function vote(v){if(S.votes.length>=S.order.length)return;S.votes.push([v,Math.round((Date.now()-t0)/1000)]);keep();show()}
+function intro(){words();$("q").textContent=$("n").textContent="";$("intro").hidden=false;for(const e of[$("v"),document.querySelector("footer")])e.hidden=true;
+ $("go").onclick=()=>{S.voter=$("who").value.trim()||"?";keep();show()}}
+$("lang").onclick=()=>{lang=lang==="fr"?"en":"fr";$("lang").blur();show()};
+function sheet(){return{title:D.title,voter:S.voter,screen:[innerWidth,innerHeight,devicePixelRatio],votes:S.votes.map(([v,s],k)=>{const [i,f]=S.order[k];return{duel:i,winner:v==="0"?null:(v==="l")===f?"b":"a",seconds:s}})}}
+function thanks(){$("q").textContent=tr("thanks");const e=$("end");e.style.display="block";e.innerHTML=`<p>${tr("send")}</p><p><button id="save">${tr("save")}</button> <button id="undo">${tr("undo")}</button> <button id="again">${tr("again")}</button></p><p>${tr("copy")}</p><textarea readonly id="t"></textarea>`;
+ finish(sheet(),"votes_"+S.voter.replace(/[^\p{L}\p{N}]+/gu,"_")+".json")}
+function finish(V,name){$("t").value=JSON.stringify(V);$("save").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([$("t").value],{type:"application/json"}));a.download=name;a.click()};
+ $("undo").onclick=()=>{S.votes.pop();keep();location.reload()};$("again").onclick=()=>{if(confirm(tr("sure"))){localStorage.removeItem(KEY);location.reload()}}}
+function rows(){return S.votes.map(([v,s],k)=>{const [i,f]=S.order[k],d=D.duels[i],w=v==="0"?null:(v==="l")===f?d.b:d.a;return{round:D.rounds[d.round].name,scene:d.scene,a:d.a,b:d.b,winner:w,seconds:s}})}
+function end(){for(const e of["v"])$(e).style.display="none";document.querySelector("footer").style.display="none";$("q").textContent=tr("result");$("n").textContent="";if(D.share)return thanks();
+ const V=rows(),e=$("end");e.style.display="block";let h="";for(const r of D.rounds){const T={},P={};for(const o of V.filter(o=>o.round===r.name)){for(const n of[o.a,o.b])T[n]=T[n]||{w:0,l:0,t:0};
+  const p=P[o.a+" / "+o.b]=P[o.a+" / "+o.b]||[0,0,0];if(o.winner===null){T[o.a].t++;T[o.b].t++;p[1]++}else{const z=o.winner===o.a?o.b:o.a;T[o.winner].w++;T[z].l++;p[o.winner===o.a?0:2]++}}
+  const g=n=>(T[n].w+T[n].t/2)/(T[n].w+T[n].l+T[n].t);h+=`<h3>${r.name}</h3><table><tr><th>Variante<th>Gagnés<th>Perdus<th>Égalités<th>Score</tr>`+Object.keys(T).sort((a,b)=>g(b)-g(a)).map(n=>`<tr><td>${n}<td>${T[n].w}<td>${T[n].l}<td>${T[n].t}<td>${Math.round(100*g(n))} %</tr>`).join("")+
+  `</table><table><tr><th>Paire<th>1er gagne<th>Égalité<th>2e gagne</tr>`+Object.entries(P).map(([k,p])=>`<tr><td>${k}<td>${p.join("<td>")}</tr>`).join("")+"</table>"}
+ e.innerHTML=h+`<p><button id="save">Enregistrer les votes</button> <button id="undo">Annuler le dernier vote</button> <button id="again">Tout recommencer</button></p><textarea readonly id="t"></textarea>`;
+ finish(V,"votes.json")}
+const undo=()=>{if(S.votes.length){S.votes.pop();keep();show()}};
+document.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>{b.blur();vote(b.dataset.v)});$("back").onclick=undo;
+let last=null;$("v").onpointermove=$("v").onpointerdown=e=>{const r=$("v").getBoundingClientRect();last={x:e.clientX-r.left,y:e.clientY-r.top};x=last.x/r.width;size(last);line()};
+const see=on=>{$("I").hidden=!on;$("tl").textContent=on?tr("orig"):tr("l");$("tr").hidden=on};
+$("game").onpointerdown=()=>see(true);$("game").onpointerup=$("game").onpointerleave=()=>see(false);
+onkeydown=e=>{if($("v").hidden||S.votes.length>=S.order.length)return;if(e.key===" "){e.preventDefault();see(true)}else if(e.repeat)return;else if("1&".includes(e.key))vote("l");else if("2é".includes(e.key))vote("r");else if("0à".includes(e.key))vote("0");
+ else if(e.key==="Backspace"){e.preventDefault();undo()}else if(e.key.toLowerCase()==="z"){zoom=zoom>1?1:2;size(last);line()}};
+onkeyup=e=>{if(e.key===" ")see(false)};onresize=()=>{size(last);line()};show();
+</script></html>

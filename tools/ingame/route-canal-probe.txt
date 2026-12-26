@@ -1,0 +1,19 @@
+# Finds a camera for the canal under the bridge (the user's place "canal-pont": -885.80 -752.83 -0.18): four
+# headings from 1.6 m above the water, 10 s each.
+route compactnr-canal-probe
+start 20
+settle 8
+zone yaw0 10
+clock 0 12
+weather 0 1632247697
+p 0 -885.8 -752.83 1.4 -8 0
+p 10 -885.8 -752.83 1.4 -8 0
+zone yaw90 10
+p 0 -885.8 -752.83 1.4 -8 90
+p 10 -885.8 -752.83 1.4 -8 90
+zone yaw180 10
+p 0 -885.8 -752.83 1.4 -8 180
+p 10 -885.8 -752.83 1.4 -8 180
+zone yaw270 10
+p 0 -885.8 -752.83 1.4 -8 -90
+p 10 -885.8 -752.83 1.4 -8 -90

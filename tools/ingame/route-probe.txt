@@ -1,0 +1,9 @@
+# One short stretch of road for a quick look at the host with the loader's probe: about 25 s once in the world.
+route compactnr-probe
+start 10
+settle 3
+zone island-road 12
+clock 0 12
+weather 0 1632247697
+p 0 -6322.322 -6898.066 17.42 -0.078 -103.868
+p 12 -6264.071 -6912.446 17.338 -0.078 -103.868

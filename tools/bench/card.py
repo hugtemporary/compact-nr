@@ -1,0 +1,288 @@
+"""Time the engine on this card, with nothing but Python and the display driver: what a tester runs and sends back.
+
+usage:  python card.py [--dll compact_nr_sm75.dll] [--weights model_dwconv.fp16] [--frames 200] [--size 1920x1080]
+                       [--runs default,small,...] [--out card_result.txt]
+
+Put this file, the engine's DLL and the weights file in one folder and run it there. It needs no toolkit, no NumPy
+and no game. Close what else uses the graphics card and plug a laptop in; it takes about a minute.
+
+It runs the engine in a fresh process per setting (the engine reads its switches when it is loaded). The settings
+are the lines of RUNS below, one per run: `python card.py --list` prints them. A DLL whose name holds "sm75" (the RTX 20
+build) runs every line marked "fp16" by default, any other DLL the lines marked "always"; --runs names others. A run
+can also be given as switches, for a setting this file does not know: --runs default,NR_V2_FLOW=8+NR_V2_EDGE=1
+After the tuner (tune_card.py) has written compact_nr.plan beside the DLL, the runs that read that file:
+--runs default,tuned,ptx7,ptx7tuned --out card_tuned.txt (every other run ignores the plan file).
+Before the first run the card is warmed with a run that is not reported (an idle card starts at a low clock, and
+the driver compiles the kernels the first time), and the default setting runs once more at the end ("again"): if the
+two differ, the card's temperature or clock moved during the test.
+It writes card_result.txt: the card, the frame time of each setting (median, quartiles, fastest), the kernel table
+and the engine's own log. That file holds no folder name and no user name. Please send it whole, also when a run
+failed: the failure is what we need to see.
+
+The frame is a synthetic picture with motion vectors and history, as tools/bench/ab.py uses; the time is the card's,
+by CUDA events around one frame. RTX 20: use compact_nr_sm75.dll. RTX 30 and newer: compact_nr.dll. The released
+compact-nr.dll runs on all of them and has the model inside: with it no weights file is needed (one beside it wins).
+"""
+import argparse, ctypes as C, os, re, statistics, struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+U, U64, P = C.c_uint32, C.c_uint64, C.c_void_p
+# One line per run: name, the engine's switches, when it runs, what is read, what it is.
+#   when   "always": for every DLL;  "fp16": in the default list of the RTX 20 DLL (the FP16 path);  "ask": only when named
+#   read   "frame": the frame's time over --frames frames;  "log": the engine is only made, the result is in its log
+#   A switch whose value is None is left to the environment's default with the plan file read (NR_PLAN is not set to 0).
+# To add a run (a new switch of the engine, a new NR_PTX bit): one line here, nothing else. The order of the lines is
+# the order of the runs. Say in the text whether the setting keeps the default's picture.
+RUNS = [
+    ("default",   {},                         "always", "frame", "the working size the network was made with (1920x1152 for a 1080p picture)"),
+    ("small",     {"NR_PADDING": "small"},    "always", "frame", "1920x1088: what nr-dropin calls padding = small (changes the picture a little)"),
+    # the FP16 path: choices made without an RTX 20, which only such a card can settle; the default's picture bit for bit
+    ("flow0",     {"NR_V2_FLOW": "0"},        "fp16",   "frame", "the frame's kernels one after the other (the default cuts each into 6 bands of rows)"),
+    ("flow3",     {"NR_V2_FLOW": "3"},        "fp16",   "frame", "3 bands of rows per kernel"),
+    ("flow6",     {"NR_V2_FLOW": "6"},        "ask",    "frame", "6 bands, named (the default)"),
+    ("flow10",    {"NR_V2_FLOW": "10"},       "fp16",   "frame", "10 bands of rows per kernel"),
+    ("rows48",    {"NR_V2_FLOW": "6", "NR_V2_FLOW_ROWS": "48"},  "fp16", "frame", "the default's bands with 48 rows of the picture per block (80)"),
+    ("rows120",   {"NR_V2_FLOW": "6", "NR_V2_FLOW_ROWS": "120"}, "fp16", "frame", "the same with 120 rows per block"),
+    ("edge0",     {"NR_V2_EDGE": "0"},        "fp16",   "frame", "without the 16-byte feature field and without the compose inside the last block"),
+    ("edge1",     {"NR_V2_EDGE": "1"},        "fp16",   "frame", "the 16-byte feature field only"),
+    ("edge2",     {"NR_V2_EDGE": "2"},        "fp16",   "frame", "the compose inside the last block only (the default has both: 3)"),
+    # how the work of the deep levels is dealt to the card's units: the engine's kernels, same picture (NATIVE N18)
+    ("cut2",      {"NR_G16_CUT": "0:2:0:2"},  "fp16",   "frame", "global blocks: contract and project as two blocks of work per unit (SM) of the card"),
+    ("cut3",      {"NR_G16_CUT": "0:3:0:3"},  "fp16",   "frame", "the same, three per unit"),
+    ("cut4",      {"NR_G16_CUT": "0:4:0:4"},  "fp16",   "frame", "the same, four per unit"),
+    ("att11",     {"NR_G16_ATT": "1:1"},      "fp16",   "frame", "global attention in the smallest blocks (1088 at 1080p)"),
+    ("att12",     {"NR_G16_ATT": "1:2"},      "fp16",   "frame", "global attention in blocks twice that size"),
+    ("tiles8",    {"NR_V2_ROWS": "8"},        "fp16",   "frame", "the 512-channel windows cut into as many blocks as the card has units, or a multiple"),
+    ("tiles12",   {"NR_V2_ROWS": "12", "NR_V2_ROWS_CTAS": "0:1"}, "fp16", "frame", "the same, and the 256-channel windows"),
+    # other roundings of the same FP16 network: within one 8-bit code of the default's picture, not the same bytes
+    ("ptx4",      {"NR_PTX": "4"},            "fp16",   "frame", "the 512-channel level on nr-dropin's own kernels, loaded inside this engine"),
+    ("ptx7",      {"NR_PTX": "7"},            "fp16",   "frame", "the same and the global blocks on nr-dropin's kernels"),
+    ("ptx8",      {"NR_PTX": "8"},            "fp16",   "frame", "the 256-channel level on nr-dropin's kernels (another rounding, as every ptx run)"),
+    ("ptx16",     {"NR_PTX": "16"},           "fp16",   "frame", "the 128-channel level on nr-dropin's row kernels"),
+    ("ptx32",     {"NR_PTX": "32"},           "fp16",   "frame", "the 64-channel level on nr-dropin's row kernels"),
+    ("ptx12",     {"NR_PTX": "12"},           "ask",    "frame", "the levels of 512 and 256 channels on nr-dropin's kernels"),
+    ("ptx60",     {"NR_PTX": "60"},           "fp16",   "frame", "the levels of 512 to 64 channels on nr-dropin's kernels"),
+    ("ptx63",     {"NR_PTX": "63"},           "fp16",   "frame", "the same and the global blocks: nr-dropin's kernels between this engine's 32-channel blocks"),
+    ("ptx64",     {"NR_PTX": "64"},           "fp16",   "frame", "the four half-resolution 32-channel blocks on nr-dropin's kernels"),
+    ("ptx128",    {"NR_PTX": "128"},          "fp16",   "frame", "the first and the last block on nr-dropin's kernels, compose as a kernel of its own"),
+    ("ptx192",    {"NR_PTX": "192"},          "ask",    "frame", "all six 32-channel blocks on nr-dropin's kernels"),
+    ("ptx255",    {"NR_PTX": "255"},          "fp16",   "frame", "every block of the network on nr-dropin's kernels (its whole FP16 path inside this engine)"),
+    ("p60flow0",  {"NR_PTX": "60", "NR_V2_FLOW": "0"},  "fp16", "frame", "ptx60 without bands: compare with flow0 (nr-dropin's kernels never run in bands)"),
+    ("p255flow0", {"NR_PTX": "255", "NR_V2_FLOW": "0"}, "fp16", "frame", "ptx255 without bands: compare with flow0"),
+    ("order",     {"NR_G16_ORDER": "0"},      "fp16",   "frame", "the global blocks' products launched in column-major order (same picture)"),
+    ("mid15",     {"NR_MID16": "15"},         "fp16",   "frame", "the decoder's merge at 64 to 512 channels as a kernel of its own (same picture)"),
+    ("mid7",      {"NR_MID16": "7"},          "fp16",   "frame", "the 64- to 512-channel levels with fewer fused kernels (another rounding)"),
+    ("onepass0",  {"NR_V2_ONEPASS": "0"},     "fp16",   "frame", "the 32-channel blocks on the two-pass kernels (another rounding)"),
+    # an option that changes the picture
+    ("half",      {"NR_RESOLUTION": "half"},  "fp16",   "frame", "the network on half the width and height (about 35 dB from the full-resolution picture)"),
+    # a card that runs FP8 by itself (RTX 40 and newer)
+    ("fp16",      {"NR_FP16": "1"},           "ask",    "frame", "the FP16 path on a card that runs FP8 by default (on an RTX 20 or 30: the default again)"),
+    # what the engine's log says, no frame time
+    ("nodes",     {"NR_NODES": "1"},          "always", "log",   "the time of every kernel of the frame, each alone"),
+    ("overlap",   {"NR_NODES": "3"},          "fp16",   "log",   "how much of the card a frame leaves idle: the kernels once, and twice side by side"),
+    # place.warps.band.pad per configuration (native/engine.cu, bench_v2): -1 and 0 are the engine's own choice
+    ("tune32",    {"NR_V2_BENCH": "-1.4.0.0;0.4.0.0;1.4.0.0;2.4.0.0;-1.4.16.0;-1.4.32.0;-1.4.64.0"},
+                                              "fp16",   "log",   "the six 32-channel launches alone, weights in three places, three band heights"),
+    # with the tuner's compact_nr.plan beside the DLL
+    ("tuned",     {"NR_PLAN": None},          "ask",    "frame", "the default with the plan's switches"),
+    ("ptx7tuned", {"NR_PTX": "7", "NR_PLAN": None}, "ask", "frame", "nr-dropin's kernels with the variants the plan names (they are inside the kit's DLL)"),
+]
+
+
+def run_of(name):
+    """(switches, read) of a run: a line of RUNS, or switches written out as NR_X=1+NR_Y=2 (their frame time)."""
+    for n, switches, _, read, _ in RUNS:
+        if n == name:
+            return switches, read
+    if re.fullmatch(r"NR_\w+=[^+=]*(\+NR_\w+=[^+=]*)*", name):
+        return dict(part.split("=", 1) for part in name.split("+")), "frame"
+    return None
+
+
+def default_runs(fp16):
+    return ",".join(n for n, _, when, _, _ in RUNS if when == "always" or (fp16 and when == "fp16"))
+
+
+def listing():
+    lines = []
+    for n, switches, when, read, text in RUNS:
+        said = " ".join(f"{k}={v}" if v is not None else "(plan file read)" for k, v in switches.items()) or "-"
+        lines.append(f"  {n:10s} {when:6s} {said:40s} {text}" + ("" if read == "frame" else "  [engine log only]"))
+    return "\n".join(lines)
+
+
+class Frame(C.Structure):   # NrFrame of native/nr.h
+    _fields_ = [("size", U), ("flags", U), ("input_rgba8", U64), ("output_rgba8", U64), ("motion_xy", U64),
+                ("input_pitch", U), ("output_pitch", U), ("motion_width", U), ("motion_height", U), ("motion_pitch", U),
+                ("motion_scale_x", C.c_float), ("motion_scale_y", C.c_float), ("intensity", C.c_float)]
+
+
+def picture(width, height):
+    """A picture with edges, gradients and fine detail; no library needed, the same on every machine."""
+    rows = []
+    for band in range(8):                                   # one row per band of 90 lines: a gradient, or a checker with grain
+        row = bytearray(width * 4)
+        for x in range(width):
+            v = x * 255 // width if band % 2 == 0 else ((x // 16) % 2) * 180 + ((x * 31) & 31)
+            i = 4 * x
+            row[i], row[i + 1], row[i + 2], row[i + 3] = v, (v * 3 // 4 + band * 9) & 255, 255 - v if band > 3 else v // 2, 255
+        rows.append(bytes(row))
+    out = bytearray()
+    for y in range(height):                                 # each line is its band's row, shifted: diagonal structure
+        row, shift = rows[(y // 90) & 7], 4 * ((y * 3) % width)
+        out += row[shift:] + row[:shift]
+    return bytes(out)
+
+
+def child(a):
+    """One engine in this process: prints `time <ms>` per measured frame, then `done`."""
+    cu = C.WinDLL("nvcuda.dll")
+    def ok(code, what):
+        if code:
+            raise RuntimeError(f"{what}: CUDA error {code}")
+    ok(cu.cuInit(0), "cuInit")
+    dev, ctx = C.c_int(), P()
+    ok(cu.cuDeviceGet(C.byref(dev), 0), "cuDeviceGet")
+    name = C.create_string_buffer(128); cu.cuDeviceGetName(name, 128, dev)
+    major, minor, sms = C.c_int(), C.c_int(), C.c_int()
+    cu.cuDeviceGetAttribute(C.byref(major), 75, dev); cu.cuDeviceGetAttribute(C.byref(minor), 76, dev)
+    cu.cuDeviceGetAttribute(C.byref(sms), 16, dev)
+    print(f"card {name.value.decode()} | compute capability {major.value}.{minor.value} | {sms.value} SMs", flush=True)
+    ok(cu.cuDevicePrimaryCtxRetain(C.byref(ctx), dev), "cuDevicePrimaryCtxRetain")
+    ok(cu.cuCtxSetCurrent(ctx), "cuCtxSetCurrent")
+    dll = Path(a.dll).resolve()
+    os.add_dll_directory(str(dll.parent))
+    nr = C.WinDLL(str(dll))
+    nr.nr_create.argtypes, nr.nr_create.restype = [C.c_wchar_p, C.c_int, U, U, C.POINTER(P)], C.c_int
+    nr.nr_stream.argtypes, nr.nr_stream.restype = [P], P
+    nr.nr_enqueue.argtypes, nr.nr_enqueue.restype = [P, C.POINTER(Frame)], C.c_int
+    nr.nr_destroy.argtypes, nr.nr_destroy.restype = [P], None
+    nr.nr_error.restype = C.c_char_p
+    w, h = a.width, a.height
+    engine = P()
+    began = time.time()
+    if nr.nr_create(str(Path(a.weights).resolve()), 0, w, h, C.byref(engine)):
+        raise RuntimeError("engine: " + nr.nr_error().decode(errors="replace"))
+    print(f"ready {time.time() - began:.1f}", flush=True)
+    cu.cuMemAlloc_v2.argtypes = [C.POINTER(U64), C.c_size_t]
+    cu.cuMemcpyHtoD_v2.argtypes = [U64, C.c_char_p, C.c_size_t]
+    image = picture(w, h)
+    mw, mh = (w + 1) // 2, (h + 1) // 2
+    motion = struct.pack("<2f", 1.0, 0.0) * (mw * mh)       # one pixel to the left per frame, at half resolution
+    source, target, field = U64(), U64(), U64()
+    for p, n in ((source, len(image)), (target, len(image)), (field, len(motion))):
+        ok(cu.cuMemAlloc_v2(C.byref(p), n), "cuMemAlloc")
+    ok(cu.cuMemcpyHtoD_v2(source, image, len(image)), "upload picture")
+    ok(cu.cuMemcpyHtoD_v2(field, motion, len(motion)), "upload motion")
+    ok(cu.cuCtxSynchronize(), "synchronize")
+    frame = Frame(C.sizeof(Frame), 1, source.value, target.value, field.value, w * 4, w * 4, mw, mh, mw * 8, 1 / w, 1 / h, 1.0)
+    start, stop = P(), P()
+    ok(cu.cuEventCreate(C.byref(start), 0), "cuEventCreate"); ok(cu.cuEventCreate(C.byref(stop), 0), "cuEventCreate")
+    cu.cuEventRecord.argtypes = [P, P]
+    stream = nr.nr_stream(engine)
+    warm = 30
+    for i in range(warm + a.frames):
+        frame.flags = 1 if i == 0 else 2                     # NR_RESET, then NR_MOTION: history on
+        ok(cu.cuEventRecord(start, stream), "cuEventRecord")
+        if nr.nr_enqueue(engine, C.byref(frame)):
+            raise RuntimeError("frame: " + nr.nr_error().decode(errors="replace"))
+        ok(cu.cuEventRecord(stop, stream), "cuEventRecord"); ok(cu.cuEventSynchronize(stop), "cuEventSynchronize")
+        ms = C.c_float()
+        ok(cu.cuEventElapsedTime(C.byref(ms), start, stop), "cuEventElapsedTime")
+        if i >= warm:
+            print(f"time {ms.value:.4f}", flush=True)
+    nr.nr_destroy(engine)
+    print("done", flush=True)
+
+
+def main():
+    here = Path(__file__).resolve().parent
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dll", default=str(next((p for p in (here / "compact_nr_sm75.dll", here / "compact_nr.dll", here / "compact-nr.dll") if p.is_file()), here / "compact_nr_sm75.dll")))
+    ap.add_argument("--weights", default=str(here / "model_dwconv.fp16"))
+    ap.add_argument("--frames", type=int, default=200)
+    ap.add_argument("--size", default="1920x1080")
+    ap.add_argument("--runs", default="", help="comma list of run names (--list) or of switches as NR_X=1+NR_Y=2; "
+                                               "default: the RTX 20 list for a DLL named *sm75*, else the runs marked always")
+    ap.add_argument("--list", action="store_true", help="print the runs and stop")
+    ap.add_argument("--out", default="card_result.txt")
+    ap.add_argument("--child", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    a.width, a.height = (int(v) for v in a.size.lower().split("x"))
+    if a.list:
+        return print(listing())
+    if a.child:
+        try:
+            return child(a)
+        except Exception as e:                               # one line, no traceback: tracebacks carry folder names
+            print(f"error {type(e).__name__}: {e}", flush=True)
+            sys.exit(1)
+    # No weights file: the engine takes the model inside its DLL when it has one (the released DLL), and says so if not.
+    if not Path(a.dll).is_file():
+        sys.exit(f"{Path(a.dll).name} is not here: put the engine's DLL next to this script, or name it with --dll")
+    report = [f"card.py, {time.strftime('%Y-%m-%d %H:%M')}, {Path(a.dll).name} ({Path(a.dll).stat().st_size} bytes), "
+              f"{Path(a.weights).name if Path(a.weights).is_file() else 'the model inside the DLL'}, {a.width}x{a.height}, {a.frames} frames per run"]
+    try:
+        smi = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,temperature.gpu,clocks.current.graphics",
+                              "--format=csv,noheader"], capture_output=True, text=True, timeout=20)
+        report.append("nvidia-smi: " + smi.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        report.append("nvidia-smi: not available")
+    if not a.runs:
+        a.runs = default_runs("sm75" in Path(a.dll).name.lower())
+    table, logs = [], []
+    def why(r):
+        said = [l[6:] for l in r.stdout.splitlines() if l.startswith("error ")]
+        return said[-1] if said else "the process stopped without a message (a crash in the engine or the driver)"
+    with tempfile.TemporaryDirectory() as tmp:
+        names = a.runs.split(",")
+        for run in names:
+            if not run_of(run):
+                sys.exit(f"unknown run {run}: {', '.join(r[0] for r in RUNS)}, or switches as NR_X=1+NR_Y=2")
+        if len(names) > 1 and names[0] == "default":
+            names = ["warm-up"] + names + ["again"]
+        for number, run in enumerate(names):
+            switches, read = run_of(run) or ({}, "frame")        # warm-up and again: the default
+            short = read == "log"
+            log = Path(tmp) / f"run{number}.log"
+            env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NR_")}
+            # NR_ALLOW_NEWER_SM lets the RTX 20 DLL start on a newer card; it does nothing on an RTX 20.
+            # NR_PLAN=0: a tuner's compact_nr.plan beside the DLL is not read, so that "default" is the build's default.
+            env.update({"NR_PLAN": "0", **switches}, NR_LOG=str(log), NR_ALLOW_NEWER_SM="1")
+            env = {k: v for k, v in env.items() if v is not None}
+            frames = "8" if short else str(a.frames)
+            print(f"[{run}] ...", flush=True)
+            r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--child", run, "--dll", a.dll, "--weights", a.weights,
+                                "--frames", frames, "--size", a.size], env=env, capture_output=True, text=True, errors="replace")
+            times = sorted(float(l.split()[1]) for l in r.stdout.splitlines() if l.startswith("time "))
+            head = [l for l in r.stdout.splitlines() if l.startswith(("card ", "ready "))]
+            if run == "warm-up":
+                if r.returncode:
+                    table.append(f"warm-up  FAILED (exit {r.returncode}): {why(r)}")
+                continue
+            if not short:
+                if times and "done" in r.stdout:
+                    q = lambda f: times[min(len(times) - 1, int(f * len(times)))]
+                    line = (f"{run:8s} median {statistics.median(times):7.3f} ms   quartiles {q(.25):.3f} {q(.75):.3f}   "
+                            f"fastest {times[0]:.3f}   slowest {times[-1]:.3f}   ({len(times)} frames)")
+                else:
+                    line = f"{run:8s} FAILED (exit {r.returncode}): {why(r)}"
+                table.append(line); print("  " + line, flush=True)
+            elif r.returncode:
+                table.append(f"{run:8s} FAILED (exit {r.returncode}): {why(r)}")
+            if head and len(report) < 3:
+                report.append(head[0])
+            text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else "(the engine wrote no log)\n"
+            text = re.sub(r" ?NR_LOG=\S+", "", text)             # the one place a folder name could be: the log's own path
+            keep = [l for l in text.splitlines() if short or "] frame " not in l or "frame:" in l]
+            logs.append(f"\n==== engine log, run '{run}' ====\n" + "\n".join(keep))
+    report += ["", "Frame time on the card:"] + table + ["", "The runs of this file (name, when, switches, what):", listing()] + logs
+    text = "\n".join(report) + "\n"
+    for folder in {str(Path(a.dll).resolve().parent), str(Path(a.weights).resolve().parent), str(Path.home()), tempfile.gettempdir()}:
+        text = text.replace(folder, "<folder>")              # an engine message may name a file with its folder
+    Path(a.out).write_text(text, encoding="utf-8")
+    print(f"\nWritten: {a.out}. Please send this file back.")
+
+
+if __name__ == "__main__":
+    main()

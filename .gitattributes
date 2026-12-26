@@ -1,0 +1,3 @@
+# Nothing here is converted on checkout or commit: the engine sources are Latin-1 with CRLF, and the patches must
+# apply byte for byte.
+* -text

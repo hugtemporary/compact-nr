@@ -1,0 +1,33 @@
+// Version resource: our own names and version. The NGX core reads a feature DLL's metadata from this
+// resource and expects four more strings (NGXMinimumDriverVersion, NGXAppId, NGXGpuArchitecture,
+// NGXApiVersion, block 040904E4; ANALYSIS.md 1.2). They are deliberately NOT here: with them, and with the
+// application id NVIDIA's own feature DLLs carry, the core of driver 621.47 took our file for a shipped
+// feature and started NVIDIA's updater for it (REPORT.md, "The real core"). Adding them is the user's call.
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904E4"
+        BEGIN
+            VALUE "CompanyName", "compact-nr project (unofficial)\0"
+            VALUE "FileDescription", "Compact neural rendering feature for NGX hosts\0"
+            VALUE "FileVersion", "1,0,0,0\0"
+            VALUE "InternalName", "compact_nr_ngx\0"
+            VALUE "OriginalFilename", "nvngx_dlssnr.dll\0"
+            VALUE "ProductName", "Compact NR\0"
+            VALUE "ProductVersion", "1,0,0,0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END
