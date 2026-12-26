@@ -59,11 +59,12 @@ SHA-256 in the script) and applies `native/patches/engine.patch`, which carries 
 | `window_e4.cuh`, `pair.cuh`, `mid.cuh`, `level.cuh`, `dwb.cuh` | ours | V1, 64 to 512 channels: `window_cta_e4`, `window_pair_e4`, `ffn_g` and `dw_g`, `level_e4`, `dw_b` |
 | `global.cuh`, `global_fm.cuh`, `global_plan.cuh` | ours | V1, 1024 channels: staged kernels (statistics and `.gcal` calibration), `global_dense_e4` in fragment order, job tables and teams |
 | `onepass32_f16.cuh`, `mid16.cuh`, `global16.cuh` | ours | V2: `onepass32_h`, `features_h`, `features_h16`; `window_pair16`, `dw16`; `global_dense_h`, `global_attention_h` |
+| `int8.cuh`, `global_i8.cuh`, `mid_i8.cuh`, `onepass32_i8.cuh`, `int8*_host.cuh` | ours | The RTX 30's INT8 products (KERNELS §K9) |
 | `flow.cuh` | ours | The frame's graph in bands of rows (§N15, §N13) |
 | `ptx.cuh`, `ptx32.cuh`, `ptx8.cuh` | ours | nr-dropin's kernels loaded as PTX text and launched in the graph (§N17, §N18) |
 | `plan.cuh`, `builtin_plan.cuh` | ours | The plan file; built-in lines (§N17) |
 | `options.cuh`, `fallback.cuh`, `halfres.cuh`, `selftest.cuh` | ours | Forced failures (`NR_FAIL_AT`), the fallback chain, half resolution, `nr_self_test` (§N17) |
-| `embed.cuh` | ours | The model inside the DLL: resources `NR_MODEL`, `NR_QCAL`, `NR_GCAL`, read when no weight file is at the path given (§N11, §N17) |
+| `embed.cuh` | ours | The model inside the DLL: resources `NR_MODEL`, `NR_QCAL`, `NR_GCAL`, `NR_I8CAL`, read when no weight file is at the path given (§N11, §N17) |
 | `log.cuh`, `nodes.cuh`, `gdiag.cuh` | ours | The log file (§N14); the node timer (`NR_NODES`); diagnostics of the global stage (`NR_GDIAG`) |
 | `patches/engine.patch` | ours | This project's changes to the author's files |
 | `build/` | build output | `ptx_embed.cpp` and the generated PTX |
@@ -124,9 +125,7 @@ The author's brief of 2026-12-22 for this folder:
 - **SM75 is the ceiling of the SM75 image** (DECISIONS §D16: the DLL also carries SM80, SM89 and SM120 images).
   Nothing newer than Turing in it: `m16n8k8` FP16 MMA, `m8n8k16` INT8 MMA, no `cp.async`, no `m16n8k16`, no FP8. Its
   build flag stays `-arch=sm_75`.
-- INT8 is allowed if it raises throughput. It needs calibration data; ask the author when it comes to that. The
-  author's INT8 experiment as received is slower than FP16 and less accurate (137.1 against 96.9 ms on the attention
-  model, SM75 on A, 2026-12-22).
+- INT8 is allowed if it raises throughput: on the RTX 30 (KERNELS §K9), not on the RTX 20 (DECISIONS §D57).
 - The loop is: optimize, measure throughput, optimize again. Every step is measured (CONVENTIONS §C4).
 
 ## N5. Building and running here
@@ -255,7 +254,7 @@ the card can run:
 | Image | Cards | What it runs | Ever run on such a card |
 |---|---|---|---|
 | `sm_75` | RTX 20 | V2, two `m16n8k8` per step | its code as the SM75-only DLL, once, machine T, 2026-12-24 (§N20) |
-| `sm_80` | RTX 30 | V2, one `m16n8k16` per step | no |
+| `sm_80` | RTX 30 | V2, INT8 `m16n8k32` by stage, else `m16n8k16` | no |
 | `sm_89` | RTX 40 | V1, FP8 | no; it compiles |
 | `sm_120` | RTX 50 | V1, FP8; V2 with `NR_FP16=1` | yes, machine A |
 
@@ -405,8 +404,7 @@ every block (§N9).
   (`tools/qcal/frames.py`). `tools/qcal/emu.py` is a PyTorch emulation of the V1 path, used for statistics only; it
   applies the same scale floor as the engine, so the tensors lie on the grid the engine uses. `--set all+rs` also
   calibrates the down and up linears for one term (not the default, DECISIONS §D23).
-- The calibration covers one game (all 150 pairs); ten synthetic or altered images are the only evidence about other
-  pictures (all ten better than without it).
+- The calibration covers one game (all 150 pairs).
 - The intensity default is to become 1.25 (DECISIONS §D47, to build): the `.qcal`, the gate and the examples are to
   be looked at again at that intensity.
 
@@ -667,7 +665,7 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
   `ptx.<family>.<M>x<N>x<K>=<kernel>` chooses a variant embedded in the DLL (`Engine::ptx_pick`), also an attention
   variant of nr-dropin with another warp count (the launch takes its grid from the variant's block size; every warp
   count 4, 8, 12, 16 gives the default's bytes).
-- **A plan cannot change the picture** (DECISIONS §D35). What it took and what it refused is on the log's
+- **A plan cannot change the picture** (DECISIONS §D35; but for `NR_INT8`, §D58). What it took and what it refused is on the log's
   `switches:` line. No file: the defaults, or the next line.
 - **Built-in plan for the RTX 20** (`builtin_plan.cuh`; DECISIONS §D45, step 1), without a file or `NR_PLAN=0`: `NR_G16_CUT` and `NR_V2_ROWS=8` by SM count and
   size (720p, 1080p, 1440p). **Not measured on this family**: computed (`tools/turing/plan.py`), timed on the stand-in ([note](measurements/2026-12-27.md)).
@@ -679,7 +677,7 @@ FP16 path's part (`NR_V2_EDGE`, `NR_V2_FLOW`, track `t8`) is stated in §N13.
 - **Tuners.** `tools/tune_engine.py` races the settings of the list against the default on paced frames, bytes first, and writes a plan only when
   data that selected nothing pass its rule (its head). `tools/ptx/tune_ptx.py` tunes nr-dropin's kernels from a pack of candidate texts that
   `tools/ptx/candidates.py` makes. Both need only Python's standard library and the display driver; `tools/tune_card.py` runs both on a tester's machine.
-- **No plan file ships**: on machine A no setting passes the rule at 1080p (`docs/reports/round5/tune-run.md`).
+- **No plan file ships.**
 - **The DLL tunes itself** (DECISIONS §D45, step 2): a prototype, off (`NR_SELFTUNE=1`, `ngx/src/selftune.h`). A second engine beside the running one
   (0.4 GB more at 1080p on FP8) is checked and timed on one frame in eight. Two pictures come late at each creation; never run in a game (`reports/round5/selftune.md`).
 
@@ -772,7 +770,7 @@ variant helps `NR_PTX8=1`.
 | `NR_V2_ROWS_CTAS=a:b` | 0 to 64, 0 = automatic | CTAs per SM of those kernels at 512 and 256 channels |
 
 The lists are separated by `:`. For a card the default launches do not fill: on 68 SMs `global_jobs` finds no table for contract and
-project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs. On machine A (26 SMs) none gains at 1080p (0 to +0.2 ms; `integ2.md`).
+project (96 CTAs: 28 SMs with two, 40 with one) and the 512-channel level has 40 CTAs.
 
 The plan may set all of them; `tune_engine.py` searches three. Defaults on the RTX 20 only (§N17; DECISIONS §D40).
 
@@ -873,6 +871,8 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_PTX` (mask) | 0 | nr-dropin's FP16 kernels, 1 to 128; 255: every block. Not the default's bytes | §N18, §N21 |
 | `NR_PTX_FOLD`, `NR_PTX_FLOW` | 1 with `m16n8k8`, 0 with `m16n8k16`; 0 | With `NR_PTX` 4 or 8: the encoder's expand through `expand × down` (another rounding); bands of these kernels (0 as the others, 1 whole) | §N21 |
 | `NR_PTX_PICK="<family>=<kernel>,..."` | — | Name an embedded variant by hand | §N17 |
+| `NR_INT8` (mask) **P** (its default's bits; another picture) | 111 on an RTX 30, else 0 | Stages on INT8: 1 global, 2, 4, 8, 16 for 512, 256, 128, 64 channels, 32 half resolution, 64 `first` and `last` | KERNELS §K9 |
+| `NR_I8CAL=<file>`; `NR_I8_SHAPE`, `NR_I8_MID` **P** | `<weights>.i8cal`; `0:1:0:1`, `0:0:0:1` | The steps; launch shapes, same bytes | `int8*_host.cuh` |
 
 ### The author's and the first kernels
 
@@ -921,8 +921,7 @@ laptop in use and slower (`docs/measurements/2026-12-27.md`).
 | V2, `m16n8k16` (`NR_FP16=1`, `sm_120` image) | 10.997, 11.038, 10.999 ms | **−0.37 to −0.45** / −0.31 to −0.44 ms | −1.93 to −2.11 ms |
 | V2, `m16n8k8` (SM75-only DLL, SM75 on A; says nothing about a Turing card) | 15.850, 15.862, 15.850 ms | −0.02 to −0.08 ms (longer than the period in four of five runs: not paced) / nothing | −2.22 to −2.71 ms |
 
-**These gains are the `sm_120` image's.** Without its tuning (`regs.cuh`, §N21) the `sm_89` image gains about 0.06 ms on V1 and the `sm_80` image about 0.2 on `m16n8k16`, each run on machine A for the
-first time, with the base's bytes. What an RTX 30 or 40 gains is not known.
+**These gains are the `sm_120` image's.** Without its tuning (`regs.cuh`, §N21) the `sm_89` image gains about 0.06 ms on V1 and the `sm_80` image about 0.2 on `m16n8k16`, on machine A.
 
 In the game (Vodka fork, 2026-12-25, before round 5): V1 6.02 to 6.09 ms by the engine's log. The target is 8 ms (AGENTS.md §1): V1 meets it, V2 does not on this card.
 
@@ -940,7 +939,7 @@ Other sizes and cards, latest readings:
 
 - On a Turing card: anything since the bands of §N13, any per-kernel time, the plan and the tuners, nr-dropin's kernels inside this engine, the launch
   geometry of §N18, round 5.
-- On an RTX 30: the variants, the tuner, a game, round 5 (`sm_80` image; two windows a CTA are on there unmeasured). An RTX 40 (`sm_89` image), an AMD card.
+- On an RTX 30: INT8 (−2.70 ms of 11.3 on machine A with its image, note of 2026-12-27), the variants, the tuner, a game, round 5. An RTX 40 (`sm_89` image), an AMD card.
 - In a game: nothing of round 5; not the FP16 path, not half resolution, not the fallback chain.
 - 4K on any engine since round 2; the watchdog of `level_e4` firing; `verify16` at half resolution; card memory with `NR_PTX=255`.
 

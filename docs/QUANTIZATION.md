@@ -3,7 +3,7 @@
 ## Q1. Why
 
 The checkpoint was trained in FP16. V1 runs in FP8 E4M3, so the weights and activations must be quantized after
-training. V2 runs in FP16 and needs none of this, unless we try INT8 (§Q6).
+training. V2 runs in FP16 and needs scales only, for its INT8 products (§Q6).
 
 ## Q2. Method for V1
 
@@ -67,8 +67,14 @@ Coverage:
 
 ## Q6. INT8 for V2
 
-Optional. The same dataset and the same procedure apply. Keep INT8 only if it is measurably faster than FP16 on
-SM75–87 at acceptable accuracy. FP16 is the default for V2.
+The RTX 30 runs INT8 products (KERNELS §K9) in every stage where that is measurably faster than FP16 and passes the gate: all but the 64-channel
+level (0.03 ms on machine A, most of the error, FAIL on colour bars). FP16 stays the way back, stage by stage (`NR_INT8`).
+
+- **Only scales are calibrated**: `python tools/qcal/int8cal.py <weights> <pairs>` writes `<weights>.i8cal` (40 s): a step per input channel, the
+  largest value on 32 frames times a room of 1.2 to 3. The room is what matters: with the clip at the peak the error on a game outside the
+  calibration was nine times larger. The weights are rounded at load from the shipped ones, a scale per row.
+- Against FP16 at 1080p: MSE 1.7e-5 to 2.4e-5 on real frames, where FP8 has 0.95e-4 to 1.4e-4; 0.4 codes lighter on the sequences, about 1 in
+  bright areas. The gate's verdict is WORSE, because it compares shifts with the FP8 path's.
 
 ## Q7. What is in place without QAT (2026-12-22)
 

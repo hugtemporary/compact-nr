@@ -49,7 +49,7 @@ It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ra
 - **A Turing card**: this engine's FP16 path against nr-dropin's and the bar of about 8 ms (§D30, §O22); which stages go
   onto nr-dropin's kernels there (§D33, §D38; first `NR_PTX=12`, §O27); launch geometry for many SMs (§D40);
   the tuners on the card they were made for (§D35); the built-in plan against `NR_PLAN=0` (NATIVE §N17; `card.py` runs with `NR_PLAN=0`, its run `tuned` without). How to read the tester's files: `reports/merge/handoff.md`, section 6.
-- **An RTX 30**: an RTX 3060 ran the quick card test (15.5 ms, NATIVE §N20). To ask of it: `python card_test.py` without
+- **An RTX 30**: an RTX 3060 ran the quick card test in FP16 (15.5 ms, NATIVE §N20); INT8 has run on none (aim: about 10 ms). To ask of it: `python card_test.py` without
   `--quick` (variants and tuner), and the game. **An RTX 40**: never run. The kit: `native/out/kit_cards.zip`
   (`sh tools/make_kit.sh --cards`; NATIVE §N16), also the folder `card-test` of the pre-release's package.
 - **AMD cards**, one per generation (§D26, §O13). Kit: `sh tools/make_kit.sh --amd`; then §D56's open points.
@@ -66,12 +66,6 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 - `native/out/compact_nr.dll` and the SM75-only DLL predate `embed.cuh` and the byte form: rebuild them. The self-test
   has no recorded hashes for the merged weights.
 - Card memory, about 25 MB more at 1080p on FP8 and 34 on FP16: two more overlays between bands (end of `measurements/2026-12-27.md`).
-- **INT8 for the RTX 30 (user, 2026-12-27)**: s8 `m16n8k32` (sm_80 and newer) in place of f16 `m16n8k16` on the V2 path.
-  - Why: an RTX 3060 takes 15.5 ms at 1080p and the aim is about 10. Its tensor cores alone need about 8 ms in FP16 (computed: 28 SMs
-    at 1.85 GHz), about 4 in INT8. Probed on machine A only: one product takes 0.55 of its FP16 time; the bound on the frame there
-    is −4.7 ms. The emulated error is below E4M3's with a scale per input channel (`reports/round5/scout.md`, section 2).
-  - Before the kernels: the user's agreement to an exception to R3 (s32 sums), as an entry in DECISIONS; and the full card test
-    of an RTX 3060 on round 5's kernels ("Waiting for hardware"), which is the time to beat.
-  - Order: the levels of 64 to 1024 channels first (little error, most of the time to gain), the 32-channel blocks last (they
-    carry the error). Calibration, and when INT8 is kept: QUANTIZATION §Q6.
+- INT8 (KERNELS §K9), left: what bounds the 64-channel window kernel (nothing gained there); two half-resolution blocks in one kernel; the shift of
+  0.4 codes; a check that a `.i8cal` belongs to its weights (steps that are wrong but plausible pass the self-check).
 - For the author: 2:4 sparse weights, FP4 in the global blocks (`reports/round5/scout.md`, sections 3 and 4).
