@@ -40,11 +40,19 @@ public:
     NgxResult Get(const char* n, void** v) const override { return pointer(n, v); }
 
     void Reset() override { values.clear(); }
+    void erase(const char* n) { values.erase(n); }
+    // A map that gives a number only as the type it was set with (what a host's map does on a mismatch is its own affair).
+    bool strict = false;
 
     size_t count() const { return values.size(); }
     bool has(const char* n) const { return values.count(n) != 0; }
 
 private:
+    static Kind kind_of(const unsigned long long*) { return U64; }
+    static Kind kind_of(const float*) { return F32; }
+    static Kind kind_of(const double*) { return F64; }
+    static Kind kind_of(const unsigned int*) { return U32; }
+    static Kind kind_of(const int*) { return I32; }
     void put(const char* n, const Value& v) { if (n) values[n] = v; }
 
     template <typename T> NgxResult number(const char* n, T* out) const {
@@ -52,6 +60,7 @@ private:
         auto it = values.find(n);
         if (it == values.end()) return NGX_FAIL_UNSUPPORTED_PARAMETER;
         const Value& x = it->second;
+        if (strict && x.kind != kind_of(out)) return NGX_FAIL_INVALID_PARAMETER;
         switch (x.kind) {
         case U64: *out = (T)x.u64; break;
         case F32: *out = (T)x.f32; break;

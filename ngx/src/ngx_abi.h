@@ -110,9 +110,15 @@ typedef void (__cdecl* NgxProgressCallback)(float progress, bool& cancel);
 // (ANALYSIS.md part 2, "the command-list problem"). ID3D12CommandQueue*, set as a pointer.
 #define NR_P_QUEUE "DLSSNR.Queue"
 // The model's own run-time parameters (native/nr.h, NrParams), one float each under this prefix: Style, Tone, Structure,
-// Skin, AutoMask, Noise, Blend, MainGain, FullSkip, Skip0 to Skip4. Not the DLSSNR.* look parameters: hosts send those
-// with values meant for another network. None of them given: the model as it is.
+// Skin, AutoMask, Noise, Blend, MainGain, FullSkip, Skip0 to Skip4. None of them given: the model as it is.
 #define NR_P_MODEL "CompactNR."
+// The controls by which hosts drive the original DLL. They act with NR_NGX_CONTROLS=1 only (feature.h, HostControls):
+// hosts send them unasked, with values chosen for another network.
+#define NR_P_STYLE "DLSSNR.Style"
+#define NR_P_TONE "DLSSNR.LocalToneStrength"
+#define NR_P_STRUCTURE "DLSSNR.LocalStructureStrength"
+#define NR_P_SKIN "DLSSNR.SkinStructureStrength"
+#define NR_P_AUTO_MASK "DLSSNR.UseAutoMask"
 // Written by the DLL for the host to read (feature.h, Feature::report).
 #define NR_P_RUNNING "CompactNR.Running"
 #define NR_P_PATH "CompactNR.Path"

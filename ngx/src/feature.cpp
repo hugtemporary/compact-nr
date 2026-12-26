@@ -29,6 +29,7 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -645,16 +646,79 @@ bool Feature::read_inputs(const NVSDK_NGX_Parameter* params, Inputs& in, NgxResu
         {NR_P_MODEL "Blend", &in.model.blend}, {NR_P_MODEL "MainGain", &in.model.main_gain}, {NR_P_MODEL "FullSkip", &in.model.full_skip},
         {NR_P_MODEL "Skip0", &in.model.skip[0]}, {NR_P_MODEL "Skip1", &in.model.skip[1]}, {NR_P_MODEL "Skip2", &in.model.skip[2]},
         {NR_P_MODEL "Skip3", &in.model.skip[3]}, {NR_P_MODEL "Skip4", &in.model.skip[4]}};
+    uint32_t compact = 0;   // which of the first five are given, in HostControls' order
     for (const auto& p : model) {
         float v = 0.0f;
         if (param_f32(params, p.name, &v) && v == v) {
             *p.to = v;
             in.has_model = true;
+            if (&p - model < HostControls::COUNT) compact |= 1u << (&p - model);
         }
     }
     in.model.auto_mask = mask != 0.0f;
+    read_controls(params, compact, in);
     *result = NGX_OK;
     return true;
+}
+
+// The original's controls onto the engine's parameters. The ranges are the network's own (set_controls of the PyTorch
+// definition): a value outside is brought to the nearest end. A control that is not given leaves the model's own value.
+void Feature::read_controls(const NVSDK_NGX_Parameter* params, uint32_t compact, Inputs& in) {
+    static const bool act = env_on(L"NR_NGX_CONTROLS");
+    static const struct { const char* name; bool whole; float low, high; } controls[HostControls::COUNT] = {
+        {NR_P_STYLE, true, 0.0f, 2.0f}, {NR_P_TONE, false, 0.0f, 2.0f}, {NR_P_STRUCTURE, false, 0.0f, 2.0f},
+        {NR_P_SKIN, false, -1.0f, 2.0f}, {NR_P_AUTO_MASK, true, 0.0f, 1.0f}};
+    HostControls now;
+    for (int i = 0; i < HostControls::COUNT; ++i) {
+        const uint32_t bit = 1u << i;
+        float v = 0.0f;
+        const Given given = param_number(params, controls[i].name, controls[i].whole, &v);
+        if (given == GIVEN_NOT) continue;
+        now.given |= bit;
+        if (given == GIVEN_BAD) { now.bad |= bit; continue; }
+        now.value[i] = v;
+        if (compact & bit) { now.beaten |= bit; continue; }
+        if (!act) continue;
+        if (i == HostControls::AUTO_MASK) v = v != 0.0f ? 1.0f : 0.0f;
+        v = std::min(controls[i].high, std::max(controls[i].low, v));
+        switch (i) {
+        case HostControls::STYLE: in.model.style = v; break;
+        case HostControls::TONE: in.model.tone = v; break;
+        case HostControls::STRUCTURE: in.model.structure = v; break;
+        case HostControls::SKIN: in.model.skin = v < 0.0f ? -1.0f : v; break;   // negative: follows the structure
+        case HostControls::AUTO_MASK: in.model.auto_mask = v != 0.0f; break;
+        }
+        in.has_model = true;
+    }
+    log_controls(now, act, in.model);
+}
+
+// What the host sends and whether it acts: at the first frame, and when it changes, at most one line a second (the
+// newest values, a slider in motion is not written step by step) and 200 lines in all.
+void Feature::log_controls(const HostControls& now, bool act, const ModelParams& model) {
+    static_assert(sizeof(HostControls) == 32, "compared as bytes");
+    if (logged_controls_lines && !memcmp(&now, &logged_controls, sizeof(now))) return;
+    if (logged_controls_lines >= 200 || (logged_controls_lines && now_ms() - logged_controls_ms < 1000.0)) return;
+    static const char* const names[HostControls::COUNT] = {"Style", "LocalToneStrength", "LocalStructureStrength",
+                                                           "SkinStructureStrength", "UseAutoMask"};
+    std::string sent;
+    for (int i = 0; i < HostControls::COUNT; ++i) {
+        const uint32_t bit = 1u << i;
+        char text[96];
+        if (!(now.given & bit)) snprintf(text, sizeof(text), "%s absent", names[i]);
+        else if (now.bad & bit) snprintf(text, sizeof(text), "%s not a number", names[i]);
+        else snprintf(text, sizeof(text), "%s %.3g%s", names[i], now.value[i], now.beaten & bit ? " (CompactNR.* wins)" : "");
+        sent += (i ? ", " : "") + std::string(text);
+    }
+    if (!now.given) nrlog("host controls: the host sends none of the DLSSNR.* look controls");
+    else if (!act) nrlog("host controls: %s; they do not act (NR_NGX_CONTROLS=1 makes them)", sent.c_str());
+    else if (!api || !api->set_params) nrlog("host controls: %s; they do not act (the engine takes no parameters)", sent.c_str());
+    else if (!(now.given & ~now.bad & ~now.beaten)) nrlog("host controls: %s; none of them acts", sent.c_str());
+    else nrlog("host controls: %s; in effect: style %.3g, tone %.3g, structure %.3g, skin %.3g, auto mask %u", sent.c_str(),
+               model.style, model.tone, model.structure, model.skin, model.auto_mask);
+    logged_controls = now;
+    logged_controls_ms = now_ms();
+    if (++logged_controls_lines == 200) nrlog("host controls: 200 lines written, no more of them");
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE Feature::write_table(uint64_t entry, const Inputs& in, int capture, int shown) {

@@ -63,6 +63,10 @@ bool param_resource(const NVSDK_NGX_Parameter* p, const char* name, ID3D12Resour
 bool param_pointer(const NVSDK_NGX_Parameter* p, const char* name, void** out);
 bool param_u32(const NVSDK_NGX_Parameter* p, const char* name, uint32_t* out);
 bool param_f32(const NVSDK_NGX_Parameter* p, const char* name, float* out);
+// A number whatever type the host gave it: a map may convert between the types or refuse the wrong one. `whole`: hosts
+// give it as int or unsigned, so those are asked first, and a fraction is cut off. GIVEN_BAD: there, but not finite.
+enum Given { GIVEN_NOT, GIVEN_OK, GIVEN_BAD };
+Given param_number(const NVSDK_NGX_Parameter* p, const char* name, bool whole, float* out);
 void param_set_i32(NVSDK_NGX_Parameter* p, const char* name, int value);
 void param_set_u32(NVSDK_NGX_Parameter* p, const char* name, unsigned int value);
 
