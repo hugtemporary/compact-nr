@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..605423e 100644
+index 25f8092..f58ba3c 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5541 @@
+@@ -1,591 +1,5548 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -2170,7 +2170,7 @@ index 25f8092..605423e 100644
 +        for (int i = 0; i < 2; ++i) blocks32 = blocks32 && one(enc_[0][i]) && one(dec_[0][i]);
 +        bool pairs = wdown_[0].w && fup_[0].w;
 +        for (int l = 1; l < levels; ++l) pairs = pairs && can_pair(enc_[l]) && can_pair(dec_[l]) && wdown_[l - 1].w && fup_[l - 1].w;
-+        return fp8_ && has_dwconv_ && bilinear_ && blocks32 && pairs && !half_ && !stats_ && !narrow_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
++        return fp8_ && has_dwconv_ && bilinear_ && blocks32 && pairs && !half_ && !stats_ && (narrow_file_.empty() || (narrow_on_ && narrow_late_ && narrow_pair_)) && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
 +            pair_ == 63 && level_ == 8 && dwb_ == 3 && mid_ && window_mode_ == 1 && !window_skip_ && fp8_min_ == 32 && !fused32_ && !int8_32_ && !rs_old_ && duo_ && (edge_ & 6) == 6 &&
 +            onepass_ && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !onepass_compose_ && onepass_skip8_ &&
 +            rs_terms_ >= levels && !rs_one_ &&   // one term in a resampling linear: other kernels, which read forms that Passing gives back
@@ -2183,7 +2183,7 @@ index 25f8092..605423e 100644
 +        for (int i = 0; i < 2; ++i) blocks = blocks && enc_[0][i].one16.table && dec_[0][i].one16.table;
 +        for (int l = 1; l < levels; ++l) blocks = blocks && can_pair16(enc_[l]) && can_pair16(dec_[l]) && udown_[l - 1] && uup_[l - 1];
 +        const bool near_padding = geometry_.padded_width - 1 <= 2 * (geometry_.width - 1) && geometry_.padded_height - 1 <= 2 * (geometry_.height - 1);   // features_h16 (pipeline)
-+        return has_dwconv_ && bilinear_ && blocks && near_padding && !half_ && !stats_ && !narrow_on_ && !narrow16_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
++        return has_dwconv_ && bilinear_ && blocks && near_padding && !half_ && !stats_ && !narrow_on_ && (narrow_file_.empty() || narrow16_on_) && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
 +            onepass16_ && edge16_ == 3 && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !rs_old_ && !fused32_ && !int8_32_ &&
 +            mid16_ == 31 && !pair16_stop_ && g16_ && g16_fold_ && g16_down_[levels - 1] && g16_up_[levels - 1] && !global_skip_ && calibration_out_.empty();
 +    }
@@ -2983,7 +2983,7 @@ index 25f8092..605423e 100644
 +        auto field = [&](auto*& at, size_t bytes, unsigned live) { fields.push_back({reinterpret_cast<void**>(&at), bytes, live, __LINE__}); };
 +        field(history_, out * 8, ALWAYS);
 +        field(warped_, out * 8, ALWAYS);
-+        field(full_, P * 32, ALWAYS);    // the skip of `first`
++        field(full_, P * (narrow_on_ ? 16 : 32), ALWAYS);    // the skip of `first`: a byte a channel
 +        field(alt0_, P * 16, ALWAYS);    // the skip of the half-resolution blocks
 +        for (int l = 1; l < levels; ++l) field(states_[l], (P >> (2 * (l + 1))) * (32 << l), l + 1 < levels ? ALWAYS : DOWN | GLOBAL | UP);
 +        field(states_[levels], (P >> (2 * (levels + 1))) * (32 << levels) * 2, GLOBAL);
@@ -2999,7 +2999,13 @@ index 25f8092..605423e 100644
 +        field(global_attended_, padded * 1024, GLOBAL);
 +        field(global_state_fm_, padded * 2048, GLOBAL);
 +        field(global_pooled_, std::max(padded * 512, (rs_dense_ & 16 ? (P >> 4) * 64 : (P >> 6) * 128) + 4096), GLOBAL);
++        // The narrow kernels have fields of their own: what lets the two pairs below share is proven for the 32-channel kernels only.
++        if (narrow_on_) {
++            field(pool_, P * 16, FRONT);
++            field(value_down_, value_bytes_, FRONT | DOWN);
++        }
 +        resources_.place(std::move(fields), ALWAYS);
++        if (narrow_on_) return;
 +        // In front of the global stage every kernel has read a row of its input before a kernel two further on writes over it: the
 +        // pooled field goes over the features, the value fields over the half-resolution state (flow::separate makes the bands wait
 +        // for it; tools/verify8 proves it from the final arguments).
@@ -3026,10 +3032,10 @@ index 25f8092..605423e 100644
 +        auto field = [&](auto*& at, size_t bytes, unsigned live) { fields.push_back({reinterpret_cast<void**>(&at), bytes, live, __LINE__}); };
 +        field(history_, out * 8, ALWAYS);
 +        field(warped_, out * 8, ALWAYS);
-+        field(skip16_, P * 64, ALWAYS);
++        field(skip16_, P * (narrow16_on_ ? 32 : 64), ALWAYS);   // halves, 16 or 32 channels
 +        for (int l = 0; l < levels; ++l) field(states_[l], (P >> (2 * (l + 1))) * (64 << l), ALWAYS);
 +        field(features_, P * 16, FRONT);
-+        field(alt0_, P * 16, ENDS);
++        field(alt0_, P * 16, narrow16_on_ ? ALWAYS : ENDS);   // narrow: the encoder is one launch, so the level's skip may lie here (encode_narrow16)
 +        field(pool_, P * 4 + 8192, FRONT);
 +        up_bytes_ = P * 8 + 8192;
 +        field(up_scratch_, up_bytes_, GLOBAL | BEHIND);
@@ -5389,7 +5395,8 @@ index 25f8092..605423e 100644
 +        if (capturing_) fail_here("capture");
 +        ptx_natural_ = false;   // NR_PTX: the global state starts in this engine's layout unless g16_down says otherwise
 +        // `first` writes its state into dw_a_, then the two pointers change places until `last` (onepass32h): dw_a_ is the value field between.
-+        if (skip16_) { dw_a_ = skip16_; full_ = value_down_; }
++        // The narrow `first` writes its state where `last` reads it: no exchange.
++        if (skip16_) { dw_a_ = narrow16_on_ ? value_down_ : skip16_; full_ = narrow16_on_ ? skip16_ : value_down_; }
 +        int w = geometry_.padded_width, h = geometry_.padded_height;
 +        int output_grid = blocks(geometry_.width * geometry_.height);
 +        // NR_RS_OLD & 1: the separate warp, features, lift, head and compose kernels (history of three halves per
