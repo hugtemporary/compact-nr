@@ -476,6 +476,13 @@ quality gate: the picture may then differ slightly between two cards. Within one
 Answers the default half of O27: about 0.5 ms on the SM75 image on machine A, a rounding of its own (1 code at most). It becomes the RTX 20's
 default when a real one has shown the gain.
 
+### D60. AMD stays on Vulkan (2026-12-27, user)
+The model's author asked for AMD's counterpart of CUDA instead. On the facts of `docs/reports/lab/amd-hip.md` the Vulkan backend stays; HIP comes back only if a tester's
+card shows that AMD's shader compiler is what holds us back.
+
+### D61. We set the values of the controls, not the hosts (2026-12-27, user)
+The five settings of D55 are to be fixed by us as soon as possible. `NR_NGX_CONTROLS` (a host's `DLSSNR.*` controls act) therefore stays off by default: hosts send values made for another network.
+
 ### D13. External checkouts live in `third_party/`, untracked (2026-12-22)
 `third_party/open-dlss` at `b9d4f7e8dc04a946a60207db73330177a586f1f1`, the commit Bandaid's bridge was written
 against. `third_party/larp-more-better` at `82a3657` (release v0.8.1).

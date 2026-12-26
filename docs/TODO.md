@@ -9,7 +9,7 @@ Decisions: [DECISIONS.md](DECISIONS.md).
 1. **The weights**: the one we ship or `checkpoint_0000750`, trained further from it (MODEL §M7), first in the user's blind duels
    and calibrated for FP8 (ledger, 2026-12-26). Waits for the votes of several people on both in FP8:
    `python tools/params/duel.py tally native/out/weights_cmp/share <votes>`.
-2. **The five settings** (§D55) on those weights, with the user: sheets of style × local tone × structure, then blind
+2. **The five settings** (§D55), to be fixed as soon as possible (§D61), on those weights, with the user: sheets of style × local tone × structure, then blind
    pairs. Gives the default preset (§D47).
 3. **QAT** at that preset: first the calibration as §Q4 has it (history, three sizes), then training for this engine's
    rounding (§D29, §D49), judged on both paths and by eye: the user preferred FP8's texture to FP16's; then the 16-channel network (§D46, §O20).
@@ -44,8 +44,6 @@ It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ra
 
 - **Two decisions of round 5** (NATIVE §N21): the 16-channel ends (§O20) and small padding (§O29). New for the first (lab round, `reports/lab/2-results.md`): joined
   with INT8 it gives 7.15 ms against 8.3 on machine A, closer to FP16 than the FP8 path is, and it no longer costs card memory. Sheets: `native/out/examples_lab/`.
-- **`NR_NGX_CONTROLS` on or off by default** (`reports/lab/controls.md`): on, a host's own sliders for the original DLL act; hosts nobody touched lose half of the effect or more.
-- **AMD stays on Vulkan?** (`reports/lab/amd-hip.md`): recommended until an AMD card has run the kit.
 - Sending `native/out/kit_rtx20.zip` to the tester with the RTX 2080 Ti, when he is available (§O22).
 
 ## Waiting for hardware
