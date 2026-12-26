@@ -665,6 +665,9 @@ bool Feature::read_inputs(const NVSDK_NGX_Parameter* params, Inputs& in, NgxResu
 // definition): a value outside is brought to the nearest end. A control that is not given leaves the model's own value.
 void Feature::read_controls(const NVSDK_NGX_Parameter* params, uint32_t compact, Inputs& in) {
     static const bool act = env_on(L"NR_NGX_CONTROLS");
+    // For the log alone the host's map is not asked at every frame.
+    if (!act && logged_controls_lines && (logged_controls_lines >= 200 || now_ms() - asked_controls_ms < 1000.0)) return;
+    asked_controls_ms = now_ms();
     static const struct { const char* name; bool whole; float low, high; } controls[HostControls::COUNT] = {
         {NR_P_STYLE, true, 0.0f, 2.0f}, {NR_P_TONE, false, 0.0f, 2.0f}, {NR_P_STRUCTURE, false, 0.0f, 2.0f},
         {NR_P_SKIN, false, -1.0f, 2.0f}, {NR_P_AUTO_MASK, true, 0.0f, 1.0f}};

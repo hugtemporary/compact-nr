@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..f58ba3c 100644
+index 25f8092..88c83d6 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5548 @@
+@@ -1,591 +1,5550 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -2960,7 +2960,8 @@ index 25f8092..f58ba3c 100644
 +    // and each waits for everything in front of it (flow.cuh, OTHER), in the banded graph as in the captured chain.
 +    enum Part : unsigned { FRONT = 1, DOWN = 2, GLOBAL = 4, UP = 8, BEHIND = 16, ALWAYS = 31 };   // DOWN, UP: level_e4 at 512 channels, into the global stage and out of it
 +    // The memory of allocate() for lean_: the fields between the blocks are E4M3 bytes, and what never lives at the same time shares
-+    // memory (EngineResources::place). P, the padded pixels: in bytes, all parts together 32 P above what lives throughout.
++    // memory (EngineResources::place). P, the padded pixels: in bytes, all parts together 32 P above what lives throughout (a little more
++    // with a narrow network, whose states at 32 channels' levels are half as large).
 +    void allocate_shared() {
 +        const size_t P = static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height, out = static_cast<size_t>(picture_.width) * picture_.height;
 +        const int global_tokens = static_cast<int>(P / 4096);
@@ -2984,10 +2985,11 @@ index 25f8092..f58ba3c 100644
 +        field(history_, out * 8, ALWAYS);
 +        field(warped_, out * 8, ALWAYS);
 +        field(full_, P * (narrow_on_ ? 16 : 32), ALWAYS);    // the skip of `first`: a byte a channel
-+        field(alt0_, P * 16, ALWAYS);    // the skip of the half-resolution blocks
++        const size_t half_state = P * (narrow_on_ ? 8 : 16);   // 16 or 32 channels of halves
++        field(alt0_, half_state, ALWAYS);    // the skip of the half-resolution blocks
 +        for (int l = 1; l < levels; ++l) field(states_[l], (P >> (2 * (l + 1))) * (32 << l), l + 1 < levels ? ALWAYS : DOWN | GLOBAL | UP);
 +        field(states_[levels], (P >> (2 * (levels + 1))) * (32 << levels) * 2, GLOBAL);
-+        field(states_[0], P * 16, FRONT | DOWN | BEHIND);
++        field(states_[0], half_state, FRONT | DOWN | BEHIND);
 +        field(features_, P * 16, FRONT);
 +        up_bytes_ = P * 8 + 8192;        // of all levels, which flow::separate puts side by side
 +        field(up_scratch_, up_bytes_, GLOBAL | UP | BEHIND);
@@ -3001,7 +3003,7 @@ index 25f8092..f58ba3c 100644
 +        field(global_pooled_, std::max(padded * 512, (rs_dense_ & 16 ? (P >> 4) * 64 : (P >> 6) * 128) + 4096), GLOBAL);
 +        // The narrow kernels have fields of their own: what lets the two pairs below share is proven for the 32-channel kernels only.
 +        if (narrow_on_) {
-+            field(pool_, P * 16, FRONT);
++            field(pool_, P * 2 + 8192, FRONT);
 +            field(value_down_, value_bytes_, FRONT | DOWN);
 +        }
 +        resources_.place(std::move(fields), ALWAYS);

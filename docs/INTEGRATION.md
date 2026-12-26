@@ -390,9 +390,8 @@ used.
   At 0 the DLL does not run the network and hands the picture back exactly.
 - The model's own parameters (MODEL §M9) are floats under the prefix `CompactNR.` (`ngx/src/ngx_abi.h`):
   `CompactNR.Style`, `Tone`, `Structure`, `Skin`, `AutoMask`, `Noise`, `Blend`, `MainGain`, `FullSkip`, `Skip0`
-  to `Skip4`. None given: the model as it is. The `DLSSNR.*` look parameters (style, tone, structure, skin, auto
-  mask) are not read: both hosts send those with fixed values meant for another network (style 0, tone 0), which
-  would change the picture unasked.
+  to `Skip4`. None given: the model as it is. The original's `DLSSNR.*` look controls act with `NR_NGX_CONTROLS=1`
+  only (`CompactNR.*` wins): hosts send them unasked, for another network. The log says what a host sends.
 - What it writes back for the host (`CompactNR.Running`, `CompactNR.Path`, `CompactNR.HalfResolution`): §I19.
 
 **The picture must be the presented 8-bit one**, which the network was trained on. A scene-linear picture, which

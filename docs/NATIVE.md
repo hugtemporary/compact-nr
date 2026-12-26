@@ -102,8 +102,7 @@ named FP16 tensors):
 - Checked against the PyTorch reference (`tools/reference/model_compact_te.py`, the definition from `Context.txt`):
   the FP16 path is within 1 RGB8 code at 720p, 1080p and 1440p, and 4.8e-7 to 5.0e-7 of MSE with history on the two
   in-game sequences (2026-12-23). The FP8 path is judged against the FP16 output (§N9).
-- The 16-channel version of the full-resolution blocks (`docs/reports/round4/prune.md`, `narrow.md`) is not in this
-  engine; its port, off unless a `.narrow` file lies beside the weights, is to build (DECISIONS §D46).
+- The 16-channel version of the full-resolution blocks runs when a `.narrow` file lies beside the weights (§N21).
 
 ## N3. Where the time goes, by construction
 
@@ -488,7 +487,7 @@ and no permutation of the K axis anywhere: a state has one form, and an epilogue
   stays in natural order and the 64-channel window kernel pools it itself.
 - `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE`, `NR_STATS` act on the old kernels only: set `NR_V2=0` with them, and with `NR_DW_GENERIC`,
   `NR_FUSED32` or `NR_INT8_32`, which leave the global kernels on. `NR_GENERIC` turns the new kernels off by itself.
-- **Card memory at 1080p: FP8 346 MB, FP16 498**, the CUDA context 91 more (`lean_path`, `lean_path16`); with a switch that asks for other
+- **Card memory at 1080p: FP8 346 MB, FP16 498; with a `.narrow` file 292 and 424**, the CUDA context 91 more (`lean_path`, `lean_path16`); with a switch that asks for other
   kernels 1162 and 1006 (logged). Buffers that never live at the same time share memory: a kernel that uses another one has to be entered in
   `allocate_shared` or `allocate_shared16`, then `verify8`, `verify16`. (Note 2026-12-27.)
 

@@ -53,7 +53,12 @@ def load(path):
             raise Refused(f"{path.name}: the package 'safetensors' is not installed (pip install safetensors), or give a .pt")
         with safe_open(str(path), "pt") as file:
             return {**{name: file.get_tensor(name) for name in file.keys()}, "metadata": dict(file.metadata() or {})}
-    return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except OSError:
+        raise
+    except Exception as error:   # an old format, a pickle that weights_only does not allow, a broken file
+        raise Refused(f"{path.name}: PyTorch cannot read it safely: {str(error).splitlines()[0][:200]}")
 
 
 def number(value):
@@ -78,19 +83,25 @@ def read_lora(path):
     else:
         tensors = {k: v for k, v in data.items() if isinstance(v, torch.Tensor)}
         extras = {k: v for k, v in data.items() if k not in tensors}
+        for key in [k for k in tensors if k in ("alpha", "lora_alpha") and number(tensors[k]) is not None]:   # the file's own, stored as a tensor
+            extras[key] = number(tensors.pop(key))
         # a plain number can be a module's alpha
         for key in [k for k, v in extras.items() if ALPHA.match(k) and number(v) is not None]:
             tensors[key] = torch.tensor(float(extras.pop(key)))
     if not tensors:
         raise Refused(f"{path.name}: no tensors found at the top or under {', '.join(CONTAINERS)}; keys: {', '.join(map(str, data))[:300]}")
     for key, value in extras.items():
+        if key in ("alpha", "lora_alpha") and number(value) is not None:
+            continue
         if isinstance(value, torch.Tensor) or is_tensors(value):
             raise Refused(f"{path.name}: tensors under '{key}' that would not be merged")
 
     alpha, base, rslora, found = None, None, False, []
     settings = [extras] + [v for v in extras.values() if isinstance(v, dict)]
     config = path.with_name("adapter_config.json")
-    if path.stem == "adapter_model" and config.exists():
+    if path.stem != "adapter_model" and config.exists():
+        raise Refused(f"{config.name} lies beside {path.name}: if it belongs to it, the file has to be named adapter_model; else move one of them")
+    if config.exists():
         peft = json.loads(config.read_text(encoding="utf-8"))
         for key in ("alpha_pattern", "rank_pattern", "use_dora", "fan_in_fan_out"):
             if peft.get(key):
