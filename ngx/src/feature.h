@@ -147,7 +147,7 @@ private:
     int mode = 0;  // 0 undecided, 1 list (one frame late), 2 queue (same frame)
     bool said_first = false, said_format = false, said_stale = false, said_model = false, said_pass = false;
     HostControls logged_controls;      // log_controls' alone
-    double logged_controls_ms = 0;
+    double logged_controls_ms = 0, asked_controls_ms = 0;
     int logged_controls_lines = 0;
     uint64_t done_jobs = 0, dropped = 0, shown_fresh = 0, shown_passthrough = 0;
     double job_ms_sum = 0;

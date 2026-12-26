@@ -170,7 +170,7 @@ double middle(std::vector<double> v) {
 
 // Only choices that keep the engine's small memory layout (native/engine.cu, lean_path): another takes twice the memory and more.
 const char* const fp8_candidates[] = {
-    "NR_FLOW=5", "NR_FLOW=4", "NR_FLOW=8", "NR_FLOW=0", "NR_FLOW_DUO=2:100:0", "NR_FLOW_DUO=1:100:0", "NR_ONEPASS_BAND=56", "NR_ONEPASS_BAND=96", "NR_GLOBAL_TEAMS=0", "NR_GLOBAL_JOBS=0", "NR_EDGE=3"};
+    "NR_FLOW=5", "NR_FLOW=4", "NR_FLOW=8", "NR_FLOW=0", "NR_FLOW_DUO=2:100:0", "NR_FLOW_DUO=1:100:0", "NR_ONEPASS_BAND=56", "NR_ONEPASS_BAND=96", "NR_GLOBAL_TEAMS=0", "NR_GLOBAL_JOBS=0"};
 const char* const fp16_candidates[] = {
     "NR_V2_FLOW=4", "NR_V2_FLOW=8", "NR_V2_FLOW=0", "NR_G16_CUT=0:2:0:2", "NR_G16_ORDER=0", "NR_G16_JOBS=0", "NR_V2_BAND=48", "NR_V2_BAND=64",
     "NR_V2_BAND=96", "NR_V2_PLACE=0", "NR_V2_PLACE=1", "NR_V2_PLACE=2", "NR_G16_ATT=1:1"};

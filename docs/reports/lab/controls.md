@@ -10,7 +10,7 @@ Row 9 of `1-state.md`: a host that drives `DLSSNR.Style`, `.LocalToneStrength`, 
   counterpart, one by one. A control that is absent, or not finite, leaves the model's own value (style 2, tone 1, structure 1, skin -1, mask on).
 - **Off**: the pictures of before, byte for byte.
 - **Both**: the layer's log says what the host sends and whether it acts, at the first frame and when it changes (at most one line a second, 200
-  in all). A line from a run: `host controls: Style 0, LocalToneStrength 0, LocalStructureStrength 1, SkinStructureStrength -1, UseAutoMask 1; they
+  in all). With the switch off the host's map is asked for them once a second only (review). A line from a run: `host controls: Style 0, LocalToneStrength 0, LocalStructureStrength 1, SkinStructureStrength -1, UseAutoMask 1; they
   do not act (NR_NGX_CONTROLS=1 makes them)`. A tester's log therefore tells what an unknown host sends.
 
 | Host's name | Read as, in this order | Range (outside: nearest end) | Engine (`NrParams`) | Wins over it |

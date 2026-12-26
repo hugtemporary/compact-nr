@@ -104,6 +104,11 @@
                 if (!(off <= 2e-5 * all)) fault = "it was made for another model file";
             }
             if (fault.empty() && fp8_) fault = narrow_fault();
+            if (fault.empty() && !fp8_ && !narrow_file_.has("fp16.first.expand")) {   // else its presence alone would cost the INT8 ends and the small memory layout
+                nrlog::line("narrow blocks: not used, the .narrow file has no weights for the FP16 path");
+                narrow_file_.clear();
+                return;
+            }
         } catch (const std::exception& error) {
             if (named) throw;
             fault = error.what();
