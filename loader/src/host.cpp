@@ -710,6 +710,8 @@ uint32_t height() { return shown_h; }
 
 void attach(HMODULE) {
     HMODULE host = GetModuleHandleW(nullptr);
+    // LarpMoreBetter 0.9.0: the program is the converted game, the host's code is this DLL, which makes the calls taken over below.
+    if (HMODULE runtime = GetModuleHandleW(L"larp_runtime.dll")) host = runtime;
     wchar_t path[MAX_PATH] = L"";
     GetModuleFileNameW(host, path, MAX_PATH);
     const wchar_t* base = wcsrchr(path, L'\\');
