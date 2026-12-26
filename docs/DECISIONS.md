@@ -385,7 +385,7 @@ Answers O28. The aim is the DLL alone in a folder, the network as fast as the ca
    one family differ). The integrator agrees: without testers it is the only way a plan gets measured on the card it
    runs on. Conditions: never a visible stall, the defaults until a candidate has won beyond the noise in both orders,
    the result kept per card, driver and build. A plan still cannot change the picture (D35).
-Neither is built.
+Step 1 is built for the RTX 20 (2026-12-27, NATIVE §N17), for no other family; step 2 is a prototype, off (§N17).
 
 ### D46. The 16-channel network goes into the merged engine as a capability that is off; whether it ships waits for the preset (2026-12-25, user) — the lean to "E Balanced" replaced by D55
 Answers the engine half of O20. **To build**: the port of `docs/reports/round4/narrow.md` onto the merged engine, the DLL
