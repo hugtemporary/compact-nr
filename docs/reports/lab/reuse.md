@@ -118,3 +118,40 @@ Any time in the engine; reuse on top of FP8 or INT8 (whether the errors add, whe
 or interface content in sequences longer than two frames; how often games cut without a reset flag; other sizes than 1080p; the
 picture judged by eye in motion; the Vulkan backend. The sequences show one game in daylight.
 No ledger row was written (the track may not touch it): the two tables are to be entered when the round is joined.
+
+## Addendum, the same day: which blocks change least, and caching those
+
+The model author's question: measure what each block adds and how much of it changes between frames, keep the ones that change most running, cache the others and refresh them every N frames.
+`reuse.py --blocks`, and arms `S<blocks>@N` (refreshes spread over the frames). First 40 frames of each sequence, which are harder for A than the 60 above.
+
+**What changes.** Mean of 0 to 7: each half-block's raw result times the gains behind it, in percent of the bottleneck's output, and its change after one frame:
+
+| seq-004102 / seq-003135 / 30 other scenes | blocks 0 to 4 | 5 | 6 | 7 |
+|---|---|---|---|---|
+| feed-forward: change | 2.5 to 4.8 / 2.0 to 3.8 / 1.7 to 2.8 | 6.8 / 5.1 / 3.9 | 11.4 / 8.6 / 6.4 | **24.1 / 17.5 / 13.4** |
+| attention: change | 1.5 to 2.6 / 1.2 to 1.7 / 1.1 to 1.6 | 3.1 / 2.5 / 2.0 | 4.8 / 3.8 / 3.2 | 9.5 / 7.5 / 8.1 |
+
+- The order holds on all three sets: the last two blocks carry most of the change. Not minor in itself: in one frame a feed-forward's result changes by 25 to 56 % of its own size, an attention's by 10 to 32 %.
+- The change keeps growing with age: after 8 frames it is 1.6 to 3.4 times that of one frame.
+
+**What it does to the picture.** MSE against full FP16, seq-004102 / seq-003135, by the work saved on every frame (blocks counted as equal):
+
+| Saved | Cached, refreshed every | MSE | Idea |
+|---|---|---|---|
+| 31 % | 0 to 4, 2 frames | 3.1e-5 / 1.1e-5 | both |
+| 38 % | 0 to 5, 2 | 3.5e-5 / 1.2e-5 | both |
+| 38 % | 0 to 3, 4 | 7.7e-5 / 2.1e-5 | stable blocks |
+| 44 % | 0 to 6, 2 | 4.3e-5 / 1.4e-5 | both |
+| **50 %** | **all, 2 (arm A)** | **5.0e-5 / 1.5e-5** | halves in turn |
+| 50 % | 0 to 4, 5 | 1.13e-4 / 3.0e-5 | stable blocks |
+| 50 % | 3 to 7, 5 | 1.91e-4 / 3.7e-5 | the blocks that change most, as a control |
+| 56 % | 0 to 4, 10 | 2.1e-4 / 5.7e-5 | stable blocks, older |
+| 58 % | 0 to 6, 3 | 8.7e-5 / 2.3e-5 | both |
+| **67 %** | **all, 3 (thirds in turn)** | **9.9e-5 / 2.5e-5** | |
+| | *shipped FP8, 60 frames* | *1.5e-4 / 7.6e-5* | |
+
+- **The choice of blocks helps, the age of the cache matters more.** At 50 % saved, the stable blocks are 1.2 to 1.7 times better to cache than the last five; caching every block for one frame is twice as good again.
+- One block cached alone, refreshed every 4 frames: 1.3e-5 to 3.7e-5 and 6.4e-6 to 1.1e-5, block 0 the cheapest and block 7 the dearest on both sequences. Leaving block 7, or 6 and 7, always on takes 9 to 30 % off A's error
+  for 6 to 12 points less saved.
+- Attention refreshed less often than the feed-forward (4 against 2 frames) is worse than thirds: 1.3e-4 / 3.1e-5.
+- **Thirds in turn save two thirds (at most 0.97 ms of 6.2) and stay under the FP8 path's mean error**; their worst 64x64 tile on seq-004102 equals FP8's (6.7e-3). Not tried on them: fast motion, cuts, a still picture.

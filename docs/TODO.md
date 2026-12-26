@@ -64,7 +64,7 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 ## Not started
 
 - **Half of the global blocks each frame** (`reports/lab/reuse.md`): blocks 0 to 3 on even frames, 4 to 7 on odd ones, the rest from the frame before. At most 0.73 ms of
-  6.2 on FP8. Its error in PyTorch is below the FP8 path's on both sequences. First: a detector of cuts that come without a reset flag; then three captured graphs, off by default.
+  6.2 on FP8. Its error in PyTorch is below the FP8 path's on both sequences. Thirds in turn (at most 0.97 ms) are too, by less; caching only the blocks that change least is worse than either. First: a detector of cuts that come without a reset flag; then three captured graphs, off by default.
 - A `.narrow` file in the released DLL: it is read from a file only, not from the resources of `embed.cuh`.
 - `m16n8k16` at 720p (§N21): a register limit by size, or `NR_V2_ROWS=12`.
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).

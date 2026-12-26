@@ -15,6 +15,11 @@ to 1080p, each starting with a reset; cuts:<folder>: curr of the same pairs in a
 scene.
 Arms: see ARMS. "none" (nothing reused) must equal the baseline bit for bit. "noise" is the full network with another noise
 draw: what the picture owes to chance. "skip" replaces every ffn() and attn() of the bottleneck by zero.
+S<blocks>@N, as S2-5-7f@4: the blocks named (f or a: that half alone) are cached and each computed again every N frames, in turn, so
+that the work of a frame stays even; T<blocks>@N: all of them on the same frame;
+two schedules are joined by a +. The other blocks run every frame.
+--blocks: what each half-block of the full network adds to the bottleneck's output and how much of it changes over 1, 2, 4 and 8
+frames: sizes of the raw result times the gains behind it, over the size of the output (RMS over all tokens and channels).
 --stack NAME=FILE.npy adds the uint8 stack of another path (replay.py --keep) as an arm.
 --check FILE.npy compares the baseline with replay.py's own torch stack.
 
@@ -59,15 +64,43 @@ ARMS = {
 }
 
 
+def arm(name):
+    """ARMS, or a schedule S<blocks>@N or T<blocks>@N."""
+    if name in ARMS or name[0] not in "ST" or "@" not in name:
+        return ARMS[name]
+    turn = {}
+    for piece in name.split("+"):
+        listed, _, every = piece[1:].partition("@")
+        items, every = listed.split("-"), int(every)
+        for j, item in enumerate(items):
+            for part in item[1:] or "fa":
+                turn[int(item[0]), part] = (every, j * every // len(items) if piece[0] == "S" else 0)
+    return lambda n, i, p: (i, p) not in turn or n % turn[i, p][0] == turn[i, p][1], False
+
+
 class Bottleneck(torch.nn.Module):
     """Takes the place of the 8 blocks. state is None for the plain network."""
 
     def __init__(self, blocks):
         super().__init__()
         self.blocks, self.state = blocks, None
+        self.kept, self.stats = None, []                 # --blocks: the raw results of the last 8 frames of the plain network
+
+    def measure(self, parts, before, after):
+        size = lambda t: float(t.float().square().mean().sqrt())            # noqa: E731
+        gain, row, out = torch.ones_like(before[0, 0, 0]).float(), {}, size(after)
+        for i in reversed(range(len(self.blocks))):
+            for part in "af":
+                now = parts[i, part].float() * gain
+                row[f"{i}{part}"] = dict(size=size(now) / out, change={lag: size(now - self.kept[-lag][0][i, part].float() * gain) / out
+                                                                       for lag in (1, 2, 4, 8) if lag <= len(self.kept)})
+                gain = gain * (self.blocks[i].attn_gain if part == "a" else self.blocks[i].ffn_gain).float()
+        row["in"] = dict(size=size(before.float() * gain) / out, change={lag: size((before - self.kept[-lag][1]).float() * gain) / out for lag in (1, 2, 4, 8) if lag <= len(self.kept)})
+        self.stats.append(row)
+        self.kept = [*self.kept, (parts, before)][-8:]
 
     def forward(self, x, first, checkpoint):
-        s = self.state
+        s, before, parts = self.state, x, {}
         if s is not None and s["n"] == 0:
             s["next"] = {}
         if s is not None and s.get("pipe") and s["n"] > 0:
@@ -89,6 +122,8 @@ class Bottleneck(torch.nn.Module):
                     y = run(x, first)
                     if s is not None:
                         s["cache"][i, part] = y
+                    elif self.kept is not None:
+                        parts[i, part] = y
                 elif s["n"] < 0:
                     y = torch.zeros_like(x)
                 else:
@@ -98,6 +133,8 @@ class Bottleneck(torch.nn.Module):
                                           align_corners=False).movedim(1, -1).half()
                         s["cache"][i, part] = y
                 x = y + x * gain
+        if parts:
+            self.measure(parts, before, x)
         return x
 
 
@@ -194,6 +231,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("case")
     parser.add_argument("--arms", default="none,noise,A,B,C,D")
+    parser.add_argument("--blocks", action="store_true")
     parser.add_argument("--settle", type=int, default=1, help="frames computed in full after a reset (not for P, Pw)")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--json", type=Path)
@@ -205,8 +243,10 @@ def main():
     model = compare.reference_model(args.checkpoint, ROOT / "tools/reference/model_compact_te.py", "cuda")
     reuse = Bottleneck(model.bottleneck)
     model.bottleneck = torch.nn.ModuleList([reuse])
+    if args.blocks:
+        reuse.kept = []
     names = ["base"] + [a for a in args.arms.split(",") if a]
-    state = {a: dict(n=0, cache={}, fresh=ARMS[a][0], grid=None, pipe=a[0] == "P", next={}, settle=args.settle) if a in ARMS else dict(n=-1, grid=None) if a == "skip" else None for a in names}
+    state = {a: dict(n=0, cache={}, fresh=arm(a)[0], grid=None, pipe=a[0] == "P", next={}, settle=args.settle) if a in ARMS or "@" in a else dict(n=-1, grid=None) if a == "skip" else None for a in names}
     stacks = {s.partition("=")[0]: np.load(s.partition("=")[2], mmap_mode="r") for s in args.stack}
     history, scores = dict.fromkeys(names), {a: Score() for a in [*names[1:], *stacks]}
     check = np.load(args.check, mmap_mode="r") if args.check else None
@@ -232,7 +272,7 @@ def main():
                 s = reuse.state = state[a]
                 if s is not None and a != "skip":
                     s["n"] = 0 if reset else s["n"]
-                    s["grid"] = grid if ARMS[a][1] and not reset else None
+                    s["grid"] = grid if arm(a)[1] and not reset else None
                 call = dict(noise=(other if a == "noise" else noise).cuda())
                 if not reset:
                     value, valid = replay.torch_warp(history[a].float(), offsets)
@@ -265,6 +305,15 @@ def main():
     if args.case.startswith("cut"):
         for a in scores:
             print(a, "mse per frame from the cut:", " ".join(f"{r['mse']:.1e}" for r in scores[a].rows[16:28]))
+    if args.blocks:
+        mean = lambda rows: float(np.mean(rows))                            # noqa: E731
+        print("| half-block | size | change over 1, 2, 4, 8 frames | change(1) / size |")
+        table = report["blocks"] = {}
+        for name in ["in", *(f"{i}{part}" for i in range(8) for part in "fa")]:
+            rows = [r[name] for r in reuse.stats[2::3 if args.case.startswith("pairs") else 1]]
+            table[name] = dict(size=mean([r["size"] for r in rows]), change={lag: mean([r["change"][lag] for r in rows if lag in r["change"]]) for lag in ((1,) if args.case.startswith("pairs") else (1, 2, 4, 8))})
+            t = table[name]
+            print(f"| {name} | {t['size']:.4f} | " + ", ".join(f"{v:.4f}" for v in t["change"].values()) + f" | {t['change'][1] / t['size']:.3f} |")
     if args.json:
         args.json.write_text(json.dumps(report))
     if args.save:
