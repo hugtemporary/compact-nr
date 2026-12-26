@@ -72,3 +72,6 @@ tools/gpu.checks/
 
 # The loader's build output, its test runs and what it writes beside itself
 loader/out/
+
+# The Vulkan backend: generated shaders and build output
+vulkan/out/

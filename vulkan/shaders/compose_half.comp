@@ -1,0 +1,21 @@
+@include "common.glsl"
+// The compose at half resolution (native/halfres.cuh): the head's four channels, computed at half the picture's size, are enlarged two
+// times bilinearly and applied to the full picture; the blend with the history runs at the picture's size, which keeps the detail.
+layout(local_size_x = 8, local_size_y = 8) in;
+@include "frame.glsl"
+layout(std430, set = 0, binding = 0) readonly buffer HeadBuf { F4 heads[]; };        // in blocks, as every level
+layout(std430, set = 0, binding = 3) writeonly buffer PictureOut { uint picture_out[]; };
+layout(std430, set = 0, binding = 4) readonly buffer PictureIn { uint picture[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer HistoryBuf { F4 history[]; };
+layout(std430, set = 0, binding = 6) readonly buffer WarpedBuf { F4 warped[]; };     // rows of the picture
+layout(push_constant) uniform PC { uint bw; } pc;
+@include "merge.glsl"
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= frame.W || p.y >= frame.H) return;
+    const uvec4 u = up_cells(p, frame.NW, frame.NH, pc.bw).at;
+    const F4 head = heads[u.x] * 0.5625hf + (heads[u.y] + heads[u.z]) * 0.1875hf + heads[u.w] * 0.0625hf;
+    const uint seen = picture[p.y * frame.in_pitch + p.x], at = p.y * frame.W + p.x;
+@include "compose.glsl"
+}

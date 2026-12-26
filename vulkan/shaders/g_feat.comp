@@ -1,0 +1,26 @@
+@include "common.glsl"
+// The frame's features and their lift to 32 channels, as a pass of its own: the matrix paths, whose first block is then an ordinary
+// one. FP16 on every path: the picture's own values do not survive a three-bit mantissa.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 2) writeonly buffer StateBuf { Row X[]; };
+layout(push_constant) uniform PC { uint w, h, bw, lift; } pc;      // the lift as half a tile, [16][32]
+@include "features.glsl"
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x;
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    F4 f[4], x[8];
+    features(r, p, f);
+@for i in 8 {
+    x[$i] = f[0].x * T32[pc.lift].w[0][$i];
+@}
+@for k in 1..16 {
+@for i in 8 {
+    x[$i] = fma(F4(f[${k//4}][${k%4}]), T32[pc.lift].w[$k][$i], x[$i]);
+@}
+@}
+@for i in 8 {
+    X[r].v[$i] = x[$i];
+@}
+}

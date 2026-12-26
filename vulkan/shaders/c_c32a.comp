@@ -1,0 +1,139 @@
+@include "coop.glsl"
+// First half of a 32-channel DWConv block on 16 pixels (g_c32a.comp): source -> feed-forward -> X, and V = value projection of X.
+@set NK = 32 // KF
+@set HK = 128 // KF
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { F4 A[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer StateBuf { F4 X[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ValueBuf { F4 V[]; };
+layout(push_constant) uniform PC {
+    uint w, h, bw, sw, sh, sbw;
+    uint ffn1, ffn2, gain, value, skip_gain, low_gain;      // cells; the gains in F4: gain as 16 equal rows, the others one row
+    float scale1, scale2, scale3;
+} pc;
+@if MODE in ("MERGE", "MERGEG") {
+layout(std430, set = 0, binding = 4) readonly buffer SkipBuf { F4 S[]; };
+@include "merge.glsl"
+@}
+shared F4 sX[16 * 8];
+shared CELL sH[16u * 128u / UNIT];
+
+void main() {
+    const uint row0 = GROUP * 16u;
+    const uvec2 corner = pixel(row0, pc.bw);
+    if (corner.y >= pc.h) return;
+@if MODE != "RAW" {
+    // Two groups of four channels per element.
+    for (uint e = LANE; e < 64u; e += SG) {
+        const uint r = e / 4u, c = (e % 4u) * 2u;
+        const uvec2 p = corner + uvec2(r & 3u, r >> 2u);
+        F4 a = F4(0.0hf), b = F4(0.0hf);
+        if (p.x < pc.w && p.y < pc.h) {
+@if MODE == "POOL" {
+            const uint at = cell(p.x * 2u, p.y * 2u, pc.sbw) * 8u + c;
+            a = (A[at] * 0.25hf + A[at + 8u] * 0.25hf) + (A[at + 32u] * 0.25hf + A[at + 40u] * 0.25hf);
+            b = (A[at + 1u] * 0.25hf + A[at + 9u] * 0.25hf) + (A[at + 33u] * 0.25hf + A[at + 41u] * 0.25hf);
+@else
+            const uvec4 u = up_cells(p, pc.sw, pc.sh, pc.sbw).at * 8u + c;
+            a = A[u.x] * 0.5625hf + (A[u.y] + A[u.z]) * 0.1875hf + A[u.w] * 0.0625hf;
+            b = A[u.x + 1u] * 0.5625hf + (A[u.y + 1u] + A[u.z + 1u]) * 0.1875hf + A[u.w + 1u] * 0.0625hf;
+@if MODE == "MERGEG" {
+            a *= W[pc.low_gain + c];
+            b *= W[pc.low_gain + c + 1u];
+@}
+            const uint s = (row0 + r) * 8u + c;
+            a = fma(S[s], W[pc.skip_gain + c], a);
+            b = fma(S[s + 1u], W[pc.skip_gain + c + 1u], b);
+@}
+        }
+        sX[r * 8u + c] = a;
+        sX[r * 8u + c + 1u] = b;
+    }
+    barrier();
+@}
+    AT x[$NK];
+@for k in NK {
+    {
+        A16 v;
+@if MODE == "RAW" {
+        coopMatLoad(v, A, row0 * 8u + ${k*KF//4}u, 8u, ROW);
+@else
+        coopMatLoad(v, sX, ${k*KF//4}u, 8u, ROW);
+@}
+        x[$k] = operand(v);
+    }
+@}
+@for c in 8 {
+    {
+        ACC h = ACC(0.0);
+@for k in NK {
+        {
+            BT b;
+            coopMatLoad(b, WT, pc.ffn1 + ${c*NK+k}u * TILE, FK, COL);
+            h = coopMatMulAdd(x[$k], b, h);
+        }
+@}
+        coopMatStore(silu_operand(h, pc.scale1), sH, ${c}u * (16u / UNIT), 128u / UNIT, ROW);
+    }
+@}
+    barrier();
+    ACC o[2];
+    o[0] = ACC(0.0);
+    o[1] = ACC(0.0);
+@for k in HK {
+    {
+        AT a;
+        coopMatLoad(a, sH, ${k}u * FK, 128u / UNIT, ROW);
+@for c in 2 {
+        {
+            BT b;
+            coopMatLoad(b, WT, pc.ffn2 + ${c*HK+k}u * TILE, FK, COL);
+            o[$c] = coopMatMulAdd(a, b, o[$c]);
+        }
+@}
+    }
+@}
+@if MODE != "RAW" {
+    barrier();
+@}
+    ACC16 y[2];
+@for c in 2 {
+    {
+@if T != "f16" {
+        o[$c] = o[$c] * FA(pc.scale2);
+@}
+        ACC16 r, g;
+@if MODE == "RAW" {
+        coopMatLoad(r, A, row0 * 8u + ${c*4}u, 8u, ROW);
+@else
+        coopMatLoad(r, sX, ${c*4}u, 8u, ROW);
+@}
+        coopMatLoad(g, W, pc.gain + ${c*4}u, 8u, ROW);
+        y[$c] = residual(ACC16(o[$c]), r, g);
+        coopMatStore(y[$c], X, row0 * 8u + ${c*4}u, 8u, ROW);
+    }
+@}
+    barrier();
+@for c in 2 {
+    coopMatStore(operand_acc(y[$c]), sH, ${c}u * (16u / UNIT), 32u / UNIT, ROW);
+@}
+    barrier();
+@for k in NK {
+    coopMatLoad(x[$k], sH, ${k}u * FK, 32u / UNIT, ROW);
+@}
+@for c in 2 {
+    {
+        ACC v = ACC(0.0);
+@for k in NK {
+        {
+            BT b;
+            coopMatLoad(b, WT, pc.value + ${c*NK+k}u * TILE, FK, COL);
+            v = coopMatMulAdd(x[$k], b, v);
+        }
+@}
+@if T != "f16" {
+        v = v * FA(pc.scale3);
+@}
+        coopMatStore(ACC16(v), V, row0 * 8u + ${c*4}u, 8u, ROW);
+    }
+@}
+}

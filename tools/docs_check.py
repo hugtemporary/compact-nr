@@ -17,11 +17,12 @@ BUDGET_KB = {
     "README.md": 9, "AGENTS.md": 11, "docs/TODO.md": 5, "docs/CONVENTIONS.md": 6, "docs/ARCHITECTURE.md": 11,
     "docs/KERNELS.md": 7, "docs/QUANTIZATION.md": 9, "docs/REFERENCES.md": 10, "docs/MODEL.md": 14,
     "docs/quality-gate.md": 13, "docs/INTEGRATION.md": 55, "docs/NATIVE.md": 85,
+    "docs/VULKAN.md": 8,
     "docs/DECISIONS.md": 70,   # a log: it grows by one short entry per decision (C6)
 }
 OWNER = {"A": "docs/ARCHITECTURE.md", "M": "docs/MODEL.md", "K": "docs/KERNELS.md", "Q": "docs/QUANTIZATION.md",
          "I": "docs/INTEGRATION.md", "N": "docs/NATIVE.md", "R": "docs/REFERENCES.md", "C": "docs/CONVENTIONS.md",
-         "D": "docs/DECISIONS.md", "O": "docs/DECISIONS.md"}
+         "V": "docs/VULKAN.md", "D": "docs/DECISIONS.md", "O": "docs/DECISIONS.md"}
 
 
 def main():

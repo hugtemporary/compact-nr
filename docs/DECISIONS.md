@@ -456,6 +456,13 @@ history blend, gains, skips) are internals we had added: they stay at the model'
 loader's panel loses them and presets A to H, which were built on them. The default is therefore chosen among the five only.
 Replaces the lean to "E Balanced" of D46 and D47. The engine's entry (`NrParams`) and the F10 menus of the patched hosts are unchanged.
 
+### D56. The Vulkan backend for AMD is in the product DLL (2026-12-26, branch `amd` merged at the user's request)
+It is this repository's own (VULKAN); nr-dropin's Vulkan engine stays a reference. The one-file DLL carries it unless built with
+`-NoVulkan` or `-Sm75Only`; an NVIDIA adapter keeps the CUDA engine. A plan and the self-tuning exist for CUDA only: on another
+adapter their entries refuse (`vulkan/src/route.cpp`).
+Open until an AMD card has run it: the 32-channel blocks in FP16 on RDNA4 (10 to 15 times closer, cost unknown; FP8 until then),
+half resolution as the default on slow cards, who gets the kit (§O13). Source: `docs/reports/round5/amd.md`, section 8.
+
 ### D13. External checkouts live in `third_party/`, untracked (2026-12-22)
 `third_party/open-dlss` at `b9d4f7e8dc04a946a60207db73330177a586f1f1`, the commit Bandaid's bridge was written
 against. `third_party/larp-more-better` at `82a3657` (release v0.8.1).

@@ -1,0 +1,49 @@
+@include "common.glsl"
+// Cosine attention over all tokens (the bottleneck): one head (y) per workgroup, one query token per invocation, the keys
+// and values uniform over the workgroup as in g_window. FP16 sums over 16 keys, FP32 over those.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer QkvBuf { Row Q[]; };    // [token][head][q, k, v]
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+layout(push_constant) uniform PC { uint tokens, heads; } pc;
+
+void main() {
+    const uint row = GROUP * 64u + gl_LocalInvocationID.x, head = gl_WorkGroupID.y, stride = pc.heads * 3u;
+    if (row >= pc.tokens) return;
+    F4 q[8];
+    vec4 sum[8];
+@for i in 8 {
+    q[$i] = Q[row * stride + head * 3u].v[$i];
+    sum[$i] = vec4(0.0);
+@}
+    float total = 0.0;
+    uint at = head * 3u;
+    [[dont_unroll]] for (uint first = 0u; first < pc.tokens; first += 16u) {
+        F4 o[8];
+        F1 part = 0.0hf;
+@for i in 8 {
+        o[$i] = F4(0.0hf);
+@}
+        const uint last = min(first + 16u, pc.tokens);
+        [[dont_unroll]] for (uint k = first; k < last; ++k) {
+            F4 a = q[0] * Q[at + 1u].v[0];
+@for i in 1..8 {
+            a = fma(q[$i], Q[at + 1u].v[$i], a);
+@}
+            const f16vec2 c = a.xy + a.zw;
+            const F1 e = attention_exp(F4(c.x + c.y), 0.08953947hf, 1.70936143hf, 1.439453125hf, 1.9775390625hf, 4u).x;
+            part += e;
+@for i in 8 {
+            o[$i] = fma(F4(e), Q[at + 2u].v[$i], o[$i]);
+@}
+            at += stride;
+        }
+        total += float(part);
+@for i in 8 {
+        sum[$i] += vec4(o[$i]);
+@}
+    }
+    const float inverse = 1.0 / max(total, 0.00006103515625);
+@for i in 8 {
+    O[row * pc.heads + head].v[$i] = F4(sum[$i] * inverse);
+@}
+}

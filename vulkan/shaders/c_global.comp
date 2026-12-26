@@ -1,0 +1,95 @@
+@include "coop.glsl"
+// Cosine attention over all tokens (g_global.comp): 16 queries and one head (y) per workgroup, 64 keys at a time. The QKV buffer is
+// filled up with zero rows to a multiple of 64 tokens: their values add nothing, their weights are left out of the sums. K = 16 only.
+layout(std430, set = 0, binding = 0) readonly buffer QkvBuf { QCELL Q[]; };      // [token][head][q, k, v][32] as operands
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { F4 O[]; };
+layout(push_constant) uniform PC { uint tokens, heads; } pc;
+shared F4 sW[16 * 16];
+shared CELL sP[16u * 64u / UNIT];
+const F1 UP = ${"0.125hf" if T == "f16" else "64.0hf"};   // weights in [4e-3, 1.7]; FP16 sums over thousands of tokens stay small
+
+void main() {
+    const uint row0 = GROUP * 16u, head = gl_WorkGroupID.y, stride = pc.heads * 96u / QUNIT, one = 96u / QUNIT;
+    if (row0 >= pc.tokens) return;
+    AT q[2];
+@for k in 2 {
+    coopMatLoad(q[$k], Q, row0 * stride + head * one + ${k*16}u / QUNIT, stride, ROW);
+@}
+    ACC o[2];
+    o[0] = ACC(0.0);
+    o[1] = ACC(0.0);
+    float total = 0.0;                      // of row LANE, for the first 16 lanes
+    [[dont_unroll]] for (uint first = 0u; first < pc.tokens; first += 64u) {
+        if (first != 0u) barrier();
+@for j in 4 {
+        {
+            ACC s = ACC(0.0);
+@for k in 2 {
+            {
+                BT b;
+                coopMatLoad(b, Q, (first + ${j*16}u) * stride + head * one + ${32+k*16}u / QUNIT, stride, COL);
+                s = coopMatMulAdd(q[$k], b, s);
+            }
+@}
+            const ACC16 e = exp_acc(s, 0.08953947hf, 1.70936143hf, 1.439453125hf, 1.9775390625hf, 4u, UP);
+            coopMatStore(e, sW, ${j*4}u, 16u, ROW);
+        }
+@}
+        barrier();
+        if (LANE < 16u) {
+            F1 t = 0.0hf;
+            const uint valid = pc.tokens - first;
+@for i in 8 {
+            {
+                F4 a = sW[LANE * 16u + ${i*2}u], b = sW[LANE * 16u + ${i*2+1}u];
+                a = mix(F4(0.0hf), a, lessThan(uvec4(0u, 1u, 2u, 3u) + ${i*8}u, uvec4(valid)));
+                b = mix(F4(0.0hf), b, lessThan(uvec4(0u, 1u, 2u, 3u) + ${i*8+4}u, uvec4(valid)));
+@if T != "f16" {
+                const fe4m3vec4 qa = fe4m3vec4(a), qb = fe4m3vec4(b);     // at most 320
+                a = F4(qa);
+                b = F4(qb);
+@}
+                const F4 c = a + b;
+                t += (c.x + c.y) + (c.z + c.w);
+@if T == "e4m3" {
+                sP[LANE * 8u + ${i}u] = uvec2(pack32(floate4m3BitsToUintEXT(qa)), pack32(floate4m3BitsToUintEXT(qb)));
+@else
+                sP[LANE * 16u + ${i*2}u] = a;
+                sP[LANE * 16u + ${i*2+1}u] = b;
+@}
+            }
+@}
+            total += float(t);
+        }
+        barrier();
+@for j in 4 {
+        {
+            AT p;
+            coopMatLoad(p, sP, ${j}u * FK, 64u / UNIT, ROW);
+@for c in 2 {
+            {
+                BT b;
+            coopMatLoad(b, Q, (first + ${j*16}u) * stride + head * one + ${64+c*16}u / QUNIT, stride, ROW);
+                o[$c] = coopMatMulAdd(p, b, o[$c]);
+            }
+@}
+        }
+@}
+    }
+    barrier();
+@for c in 2 {
+@if ACC == "f32" {
+    coopMatStore(ACC16(o[$c] * (1.0 / 1024.0)), sW, ${c*4}u, 8u, ROW);
+@else
+    coopMatStore(o[$c], sW, ${c*4}u, 8u, ROW);
+@}
+@}
+    barrier();
+    if (LANE < 16u) {
+        const float s = 1.0 / max(total, 0.00006103515625 * float(UP))${" * 1024.0" if ACC == "f32" else ""};
+        const uint to = (row0 + LANE) * pc.heads * 8u + head * 8u;
+@for i in 8 {
+        O[to + ${i}u] = F4(vec4(sW[LANE * 8u + ${i}u]) * s);
+@}
+    }
+}

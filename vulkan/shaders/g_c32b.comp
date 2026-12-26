@@ -1,0 +1,74 @@
+@include "common.glsl"
+// Second half of a 32-channel DWConv block: depthwise 3 x 3 of V, output projection, + X * gain.
+// OUT  BUF   the state is stored
+//      ONLY  the head alone, for the compose at half resolution (compose_half.comp)
+//      HEAD  the network's last block: the head and the compose with the history, straight into the picture
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer StateBuf { Row X[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ValueBuf { Row V[]; };
+layout(push_constant) uniform PC {
+    uint w, h, bw;       // the level; outside it the convolution sees zeros
+    uint vw, vh;         // the pixels wanted
+    uint dw, project, gain, head;      // weights: 9 rows, a tile, a row, F4
+} pc;
+@if OUT == "ONLY" {
+layout(std430, set = 0, binding = 3) writeonly buffer HeadBuf { F4 heads[]; };
+@}
+@if OUT == "BUF" {
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { Row O[]; };
+@}
+@if OUT == "HEAD" {
+@include "frame.glsl"
+layout(std430, set = 0, binding = 3) writeonly buffer PictureOut { uint picture_out[]; };
+layout(std430, set = 0, binding = 4) readonly buffer PictureIn { uint picture[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer HistoryBuf { F4 history[]; };
+layout(std430, set = 0, binding = 6) readonly buffer WarpedBuf { F4 warped[]; };
+@}
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x;
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.vw || p.y >= pc.vh) return;
+    F4 d[8], o[8];
+@for i in 8 {
+    d[$i] = V[r].v[$i] * R1[pc.dw + 4u].v[$i];
+@}
+@for t in 9 {
+@if t != 4 {
+    {
+        const uint nx = p.x + $t % 3u - 1u, ny = p.y + $t / 3u - 1u;    // below 0 wraps and fails the test
+        if (nx < pc.w && ny < pc.h) {
+            const uint n = cell(nx, ny, pc.bw);
+@for i in 8 {
+            d[$i] = fma(V[n].v[$i], R1[pc.dw + ${t}u].v[$i], d[$i]);
+@}
+        }
+    }
+@}
+@}
+@for i in 8 {
+    o[$i] = X[r].v[$i] * R1[pc.gain].v[$i];
+@}
+@for k in 32 {
+@for i in 8 {
+    o[$i] = fma(F4(d[${k//4}][${k%4}]), T32[pc.project].w[$k][$i], o[$i]);
+@}
+@}
+@if OUT == "BUF" {
+@for i in 8 {
+    O[r].v[$i] = o[$i];
+@}
+@else
+    F4 head = F4(0.0hf);
+@for k in 32 {
+    head = fma(F4(o[${k//4}][${k%4}]), W[pc.head + $k], head);
+@}
+@if OUT == "ONLY" {
+    heads[r] = head;
+@else
+    const uint seen = picture[p.y * frame.in_pitch + p.x];
+    const uint at = r;
+@include "compose.glsl"
+@}
+@}
+}

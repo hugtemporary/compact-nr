@@ -1,0 +1,60 @@
+@include "common.glsl"
+// One group of a grouped feed-forward: silu of the group's hidden channels, then its "mid" product, ${OC*32} outputs. One pixel per
+// invocation, one group per workgroup (y); the hidden layer never leaves the registers.
+//   C = 64 to 256: every group reads all C channels, 128 hidden, 32 outputs. C = 512: 64 channels, 256 hidden, 64 outputs.
+@set NV = OC * 8
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { F4 A[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+layout(push_constant) uniform PC {
+    uint rows, C;                // C in F4
+    uint K, step_;               // inputs of a group and the distance from group to group, in F4
+    uint hidden;                 // in groups of 32
+    uint expand, mid;            // weights: groups of four steps of K, tiles
+} pc;
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x, g = gl_WorkGroupID.y;
+    if (r >= pc.rows) return;
+    const uint at = r * pc.C + g * pc.step_;
+    F4 o[$NV];
+@for i in NV {
+    o[$i] = F4(0.0hf);
+@}
+    uint wa = pc.expand + g * pc.hidden * pc.K;
+    uint m0 = pc.mid + g * pc.hidden * ${OC}u;
+@if OC == 2 {
+    uint m1 = m0 + pc.hidden;
+@}
+    [[dont_unroll]] for (uint c = 0u; c < pc.hidden; ++c) {
+        F4 h[8];
+@for i in 8 {
+        h[$i] = F4(0.0hf);
+@}
+        [[dont_unroll]] for (uint k = 0u; k < pc.K; ++k) {
+            const F4 a = A[at + k];
+@for j in 4 {
+@for i in 8 {
+            h[$i] = fma(F4(a[$j]), Q4[wa].w[$j][$i], h[$i]);
+@}
+@}
+            ++wa;
+        }
+@for i in 8 {
+        h[$i] = silu(h[$i]);
+@}
+@for c in OC {
+@for k in 32 {
+@for i in 8 {
+        o[${c*8+i}] = fma(F4(h[${k//4}][${k%4}]), T32[m$c].w[$k][$i], o[${c*8+i}]);
+@}
+@}
+        ++m$c;
+@}
+    }
+@for c in OC {
+@for i in 8 {
+    O[r * pc.C / 8u + g * ${OC}u + ${c}u].v[$i] = o[${c*8+i}];
+@}
+@}
+}

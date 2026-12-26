@@ -92,16 +92,12 @@ landing under the baseline should be within reach if the kernels stay close to O
 
 ## K8. AMD
 
-The target is RDNA 2, 3 and 4 (DECISIONS §D26). Work is on the branch `amd` (§D54). nr-dropin's package has a Vulkan engine
-for this same model with FP8 and FP16 cooperative-matrix shaders and a plain FP16 fallback (MIT, REFERENCES §R6), never run
-on an AMD card: the starting point.
+The target is RDNA 2, 3 and 4 (DECISIONS §D26). The backend is `vulkan/`, described in VULKAN: three paths on Vulkan compute
+shaders, chosen from what the driver lists. No AMD card has run it.
 
-- **V1, RDNA4**: follow DLSSNR-AMD. Vulkan compute shaders, matrix instructions through
-  `VK_KHR_cooperative_matrix`. That project reports 3.27 ms at 1080p on an RX 9070 XT for the 310.9.16 model on
-  Linux.
-- **V2, RDNA3 and RDNA2**: DLSSNR-AMD has no such path; its README says RX 7000 and earlier lack the FP8 matrix
-  instructions. This fallback is FP16, with AMD-specific kernels where they exist.
-- The two generations of V2 probably need different kernels: RDNA3 has FP16 matrix instructions, RDNA2 has none and
-  would run ordinary FP16 compute shaders. This is general knowledge, not checked on a card or a driver: query
-  `VK_KHR_cooperative_matrix` and its supported types on each before designing V2.
-- PTX does not exist on AMD. Each PTX kernel we change needs a compatible AMD counterpart.
+- **V1, RDNA4**: FP8 E4M3 through `VK_KHR_cooperative_matrix`, 16x16x16 with an FP32 sum (the only FP8 shape and sum of that
+  generation: DLSSNR-AMD's notes, read 2026-12-26). DLSSNR-AMD reports 3.27 ms at 1080p on an RX 9070 XT for the 310.9.16 model
+  on Linux, 4.67 ms on Windows.
+- **V2, RDNA3**: FP16 matrices, 16x16x16. **RDNA2**: no matrix instructions, plain FP16 shaders; that both hold for the driver
+  of a real card is still to be seen.
+- PTX does not exist on AMD: each kernel has its counterpart in `vulkan/shaders/`.

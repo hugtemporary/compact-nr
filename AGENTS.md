@@ -60,6 +60,7 @@ These come from repeated corrections by the model's author and the user. Breakin
 | [docs/QUANTIZATION.md](docs/QUANTIZATION.md) | FP8 and INT8 calibration, QAT, dataset, acceptance criteria | §Q |
 | [docs/INTEGRATION.md](docs/INTEGRATION.md) | The one-file DLL and the NGX interface, the loader, the hosts, the signature problem | §I |
 | [docs/NATIVE.md](docs/NATIVE.md) | The engine in `native/` as it is: files, build, the paths, every switch (§N19), current timings (§N20) | §N |
+| [docs/VULKAN.md](docs/VULKAN.md) | The Vulkan backend for AMD cards: files, paths, layout, switches, how it is checked | §V |
 | [docs/measurements/README.md](docs/measurements/README.md) | **Measurement ledger**: every number, the reference points, how to reproduce; dated notes beside it | — |
 | [docs/quality-gate.md](docs/quality-gate.md) | How picture quality is judged (`tools/quality/gate.py`, QUANTIZATION §Q8) | — |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Decision log and open questions | §D, §O |
@@ -78,6 +79,7 @@ Every paragraph has a stable identifier (`§K2`, `§Q3`, …). Cite these in com
 |---|---|
 | `native/` | The engine (`compact_nr.dll`): the model author's CUDA engine, not tracked (put in place by `tools/engine_patch.py`, NATIVE §N1), with this project's kernels on top |
 | `ngx/` | Our `nvngx_dlssnr.dll`: the NGX exports on the engine, alone or with the engine inside (INTEGRATION §I14, §I19) |
+| `vulkan/` | The Vulkan backend (VULKAN §V1): the same network for cards that are not NVIDIA's, inside the product DLL |
 | `loader/` | `dlss5-loader.dll`: brings the network into a host from outside, no file of the host changed (INTEGRATION §I20) |
 | `vendor/nr-dropin/` | nr-dropin's kernel generators, autotuner and weight-pack loader, MIT (REFERENCES §R6) |
 | `host/larp-more-better/` | Patches against LarpMoreBetter v0.8.1 and the scripts that build and deploy it (INTEGRATION §I10) |

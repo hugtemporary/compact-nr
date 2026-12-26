@@ -163,10 +163,14 @@ struct Gpu {
     void init() {
         ComPtr<IDXGIFactory6> factory;
         HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+        // NR_TEST_VENDOR=8086 or 1002: an adapter of that vendor instead of NVIDIA's (the DLL's Vulkan backend; --no-reference,
+        // since the reference engine is CUDA's).
+        const char* asked = getenv("NR_TEST_VENDOR");
+        const UINT vendor = asked ? UINT(strtoul(asked, nullptr, 16)) : 0x10DE;
         for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
             DXGI_ADAPTER_DESC1 d{};
             adapter->GetDesc1(&d);
-            if (d.VendorId == 0x10DE && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            if (d.VendorId == vendor && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
                 printf("adapter: %ls\n", d.Description);
                 break;
             }

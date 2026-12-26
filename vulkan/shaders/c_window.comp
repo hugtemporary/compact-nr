@@ -1,0 +1,97 @@
+@include "coop.glsl"
+// Cosine attention of 16 query tokens (one block) of an 8 x 8 window, one head (z) per workgroup (g_window.comp). x and y are the
+// query's block; the four blocks of its window are read straight from the QKV buffer. K = 16 only.
+layout(std430, set = 0, binding = 0) readonly buffer QkvBuf { QCELL Q[]; };      // [pixel][head][q, k, v][32] as operands, zeros outside the level
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { F4 O[]; };
+layout(push_constant) uniform PC { uint w, h, bw, heads, shift_x, shift_y, bias; } pc;
+shared F4 sW[16 * 16];                       // weights, FP16
+shared CELL sP[16u * 64u / UNIT];            // the same as operands
+shared float sT[16];
+const F1 UP = ${"1.0hf" if T == "f16" else "32.0hf"};     // the weights lie in [6e-5, 9.8]: put into the range where E4M3 is finest
+
+void main() {
+    const uvec2 block = gl_WorkGroupID.xy, bh = uvec2(pc.bw, (pc.h + 3u) / 4u), shift = uvec2(pc.shift_x, pc.shift_y);
+    const uint head = gl_WorkGroupID.z, stride = pc.heads * 96u / QUNIT, one = 96u / QUNIT;
+    const uvec2 place = (block + shift) & 1u, corner = block - place;       // corner may wrap below 0: fails the tests
+    const uint row0 = (block.y * pc.bw + block.x) * 16u, query = (place.y * 2u + place.x) * 16u;
+    AT q[2];
+@for k in 2 {
+    coopMatLoad(q[$k], Q, row0 * stride + head * one + ${k*16}u / QUNIT, stride, ROW);
+@}
+@for j in 4 {
+    const uvec2 other$j = corner + uvec2(${j&1}u, ${j>>1}u);
+    const bool there$j = other$j.x < bh.x && other$j.y < bh.y;
+    const uint from$j = (other$j.y * pc.bw + other$j.x) * 16u * stride + head * one;
+    {
+        ACC16 bias;
+        coopMatLoad(bias, W, pc.bias + (head * 64u + query) * 16u + ${j*4}u, 16u, ROW);
+        ACC s = ACC(bias);
+        if (there$j) {
+@for k in 2 {
+            {
+                BT b;
+                coopMatLoad(b, Q, from$j + ${32+k*16}u / QUNIT, stride, COL);
+                s = coopMatMulAdd(q[$k], b, s);
+            }
+@}
+        }
+        const ACC16 e = exp_acc(s, 0.044921875hf, 1.30078125hf, 1.03125hf, 1.5693359375hf, 5u, UP);
+        coopMatStore(e, sW, ${j*4}u, 16u, ROW);
+    }
+@}
+    barrier();
+    for (uint r = LANE; r < 16u; r += SG) {          // a row's sum, over the weights as the product will see them
+        F1 t = 0.0hf;
+@for i in 8 {
+        {
+@if T == "f16" {
+            const F4 a = sW[r * 16u + ${i*2}u], b = sW[r * 16u + ${i*2+1}u];
+@else
+            const fe4m3vec4 qa = fe4m3vec4(sW[r * 16u + ${i*2}u]), qb = fe4m3vec4(sW[r * 16u + ${i*2+1}u]);     // at most 320
+            const F4 a = F4(qa), b = F4(qb);
+@}
+            const F4 c = a + b;
+            t += (c.x + c.y) + (c.z + c.w);
+@if T == "e4m3" {
+            sP[r * 8u + ${i}u] = uvec2(pack32(floate4m3BitsToUintEXT(qa)), pack32(floate4m3BitsToUintEXT(qb)));
+@else
+            sP[r * 16u + ${i*2}u] = a;
+            sP[r * 16u + ${i*2+1}u] = b;
+@}
+        }
+@}
+        sT[r] = 1.0 / max(float(t), 0.00006103515625);
+    }
+    barrier();
+    ACC o[2];
+    o[0] = ACC(0.0);
+    o[1] = ACC(0.0);
+@for j in 4 {
+    if (there$j) {
+        AT p;
+        coopMatLoad(p, sP, ${j}u * FK, 64u / UNIT, ROW);
+@for c in 2 {
+        {
+            BT b;
+            coopMatLoad(b, Q, from$j + ${64+c*16}u / QUNIT, stride, ROW);
+            o[$c] = coopMatMulAdd(p, b, o[$c]);
+        }
+@}
+    }
+@}
+    barrier();
+@for c in 2 {
+@if ACC == "f32" {
+    coopMatStore(ACC16(o[$c] * (1.0 / 64.0)), sW, ${c*4}u, 8u, ROW);
+@else
+    coopMatStore(o[$c], sW, ${c*4}u, 8u, ROW);
+@}
+@}
+    barrier();
+    for (uint e = LANE; e < 64u; e += SG) {
+        const uint r = e / 4u, c = (e % 4u) * 2u, to = (row0 + r) * pc.heads * 8u + head * 8u + c;
+        const float s = sT[r]${" * 64.0" if ACC == "f32" else ""};
+        O[to] = F4(vec4(sW[r * 8u + c]) * s);
+        O[to + 1u] = F4(vec4(sW[r * 8u + c + 1u]) * s);
+    }
+}

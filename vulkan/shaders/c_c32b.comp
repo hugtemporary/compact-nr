@@ -1,0 +1,102 @@
+@include "coop.glsl"
+// Second half of a 32-channel DWConv block on 16 pixels (g_c32b.comp): depthwise 3 x 3 of V in FP16 on the ordinary units,
+// output projection, + X * gain. OUT HEAD: head and compose too; ONLY: the head alone (compose_half.comp).
+@set NK = 32 // KF
+layout(std430, set = 0, binding = 0) readonly buffer StateBuf { F4 X[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ValueBuf { F4 V[]; };
+layout(push_constant) uniform PC {
+    uint w, h, bw, vw, vh;
+    uint dw, project, gain, head;      // F4, cells, F4 (16 equal rows), F4
+    float scale;
+} pc;
+@if OUT == "ONLY" {
+layout(std430, set = 0, binding = 3) writeonly buffer HeadBuf { F4 heads[]; };
+shared F4 sO[16 * 8];
+@}
+@if OUT == "BUF" {
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { F4 O[]; };
+@}
+@if OUT == "HEAD" {
+@include "frame.glsl"
+layout(std430, set = 0, binding = 3) writeonly buffer PictureOut { uint picture_out[]; };
+layout(std430, set = 0, binding = 4) readonly buffer PictureIn { uint picture[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer HistoryBuf { F4 history[]; };
+layout(std430, set = 0, binding = 6) readonly buffer WarpedBuf { F4 warped[]; };
+shared F4 sO[16 * 8];
+@}
+shared CELL sD[16u * 32u / UNIT];
+
+void main() {
+    const uint row0 = GROUP * 16u;
+    const uvec2 corner = pixel(row0, pc.bw);
+    if (corner.y >= pc.vh) return;
+    for (uint e = LANE; e < 64u; e += SG) {        // eight channels of a pixel per element
+        const uint r = e / 4u, c = (e % 4u) * 2u;
+        const uvec2 p = corner + uvec2(r & 3u, r >> 2u);
+        F4 a = F4(0.0hf), b = F4(0.0hf);
+@for t in 9 {
+        {
+            const uint nx = p.x + $t % 3u - 1u, ny = p.y + $t / 3u - 1u;
+            if (nx < pc.w && ny < pc.h) {
+                const uint n = cell(nx, ny, pc.bw) * 8u + c, m = pc.dw + ${t*8}u + c;
+                a = fma(V[n], W[m], a);
+                b = fma(V[n + 1u], W[m + 1u], b);
+            }
+        }
+@}
+@if T == "e4m3" {
+        sD[e] = cells(a, b);
+@else
+        sD[e * 2u] = ${"rounded(a)" if T == "q16" else "a"};
+        sD[e * 2u + 1u] = ${"rounded(b)" if T == "q16" else "b"};
+@}
+    }
+    barrier();
+    AT x[$NK];
+@for k in NK {
+    coopMatLoad(x[$k], sD, ${k}u * FK, 32u / UNIT, ROW);
+@}
+@for c in 2 {
+    {
+        ACC o = ACC(0.0);
+@for k in NK {
+        {
+            BT b;
+            coopMatLoad(b, WT, pc.project + ${c*NK+k}u * TILE, FK, COL);
+            o = coopMatMulAdd(x[$k], b, o);
+        }
+@}
+@if T != "f16" {
+        o = o * FA(pc.scale);
+@}
+        ACC16 r, g;
+        coopMatLoad(r, X, row0 * 8u + ${c*4}u, 8u, ROW);
+        coopMatLoad(g, W, pc.gain + ${c*4}u, 8u, ROW);
+        const ACC16 v = residual(ACC16(o), r, g);
+@if OUT == "BUF" {
+        coopMatStore(v, O, row0 * 8u + ${c*4}u, 8u, ROW);
+@else
+        coopMatStore(v, sO, ${c*4}u, 8u, ROW);
+@}
+    }
+@}
+@if OUT != "BUF" {
+    barrier();
+    for (uint e = LANE; e < 16u; e += SG) {
+        const uint r = row0 + e;
+        const uvec2 p = corner + uvec2(e & 3u, e >> 2u);
+        if (p.x >= pc.vw || p.y >= pc.vh) continue;
+        F4 head = F4(0.0hf);
+@for k in 32 {
+        head = fma(F4(sO[e * 8u + ${k//4}u][${k%4}]), W[pc.head + $k], head);
+@}
+@if OUT == "ONLY" {
+        heads[r] = head;
+@else
+        const uint seen = picture[p.y * frame.in_pitch + p.x];
+        const uint at = r;
+@include "compose.glsl"
+@}
+    }
+@}
+}

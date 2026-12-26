@@ -16,9 +16,14 @@
 #                          it: out\onefile_model\nvngx_dlssnr.dll (with -Sm75Only: out\onefile_model_sm75\). The engine's
 #                          objects are those of the build without -Weights, so "-Weights <file> -Relink" after it takes
 #                          seconds. A weight file beside the DLL still wins over the one inside (native\embed.cuh).
+#     -NoVulkan            with -OneFile: without the Vulkan backend (vulkan\, DECISIONS D54). By default it is inside, and
+#                          serves every adapter that is not NVIDIA's (vulkan\src\route.cpp); an RTX 20 build leaves it out. It
+#                          needs glslang and the Vulkan headers (vulkan\build.ps1). The engine's Direct3D adapter is compiled
+#                          under other names then (nr_cuda_d3d12_*), so "-Relink" wants objects made with the same choice.
 # NR_DEV_ARCH and NR_EXTRA in the environment reach compile.cmd as they do for native\build.ps1.
-param([switch]$OneFile, [switch]$Relink, [switch]$Sm75Only, [string]$Weights = '')
+param([switch]$OneFile, [switch]$Relink, [switch]$Sm75Only, [string]$Weights = '', [switch]$NoVulkan)
 $ErrorActionPreference = 'Stop'
+if ($Sm75Only) { $NoVulkan = $true }
 $installer = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $installer -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual Studio C++ Build Tools were not found' }
@@ -47,6 +52,7 @@ if ($OneFile) {
     if (!$env:CUDA_PATH) { throw 'CUDA_PATH must point at the CUDA Toolkit' }
     if (!(Test-Path -LiteralPath (Join-Path $native 'build.ps1'))) { throw "the engine's sources are expected in $native" }
     # This layer's objects, with the engine's entries called directly (NR_ONE_FILE).
+    if (!$NoVulkan) { $flags += ' /DNR_WITH_VULKAN' }
     $dll = "cl $flags /c /DNR_ONE_FILE /DNR_BUILD /I`"$native`" $sources /Fo`"$obj\\`""
 } else {
     $dll = "cl $flags /LD $sources /Fo`"$obj\\`" /Fe`"$out\nvngx_dlssnr.dll`" /link /DEF:`"$root\src\nvngx_dlssnr.def`" /IMPLIB:`"$obj\nvngx_dlssnr.lib`" `"$obj\version.res`" $libs"
@@ -71,7 +77,17 @@ if ($OneFile) {
     if ($Weights) { $link = "$here\weights.res $link" }
     $objects = "out\obj\$engineKind"
     $name = 'nvngx_dlssnr.dll'
-    & (Join-Path $native 'build.ps1') -Out $name -NoCublas -Objects $objects -Link $link -Relink:$Relink -Sm75Only:$Sm75Only
+    $extra = $env:NR_EXTRA
+    if (!$NoVulkan) {
+        & (Join-Path (Split-Path $root -Parent) 'vulkan\build.ps1') -Objects (Join-Path $obj 'vulkan') -Native $native
+        $link = ((Get-ChildItem (Join-Path (Split-Path $root -Parent) 'vulkan\src\*.cpp') | ForEach-Object { "$here\vulkan\$($_.BaseName).obj" }) -join ' ') + " $link"
+        $entries = 'abi', 'features', 'error', 'create', 'destroy', 'input_fence', 'output_fence', 'record_input', 'enqueue', 'record_output', 'record_input_copies',
+                   'record_output_copy', 'set_intensity', 'set_params', 'buffer', 'engine_time', 'path',
+                   'create_plan', 'tune_card', 'tune_plan', 'tune_start', 'tune_make', 'tune_drop', 'tune_stop', 'tune_enqueue', 'tune_times', 'tune_checked'
+        $env:NR_EXTRA = "$extra " + (($entries | ForEach-Object { "-Dnr_d3d12_$_=nr_cuda_d3d12_$_" }) -join ' ')
+    }
+    try { & (Join-Path $native 'build.ps1') -Out $name -NoCublas -Objects $objects -Link $link -Relink:$Relink -Sm75Only:$Sm75Only }
+    finally { $env:NR_EXTRA = $extra }
     $built = Join-Path $native "out\$name"
     if (!(Test-Path -LiteralPath $built)) { throw "the link left no $built" }
     Move-Item -LiteralPath $built -Destination (Join-Path $out $name) -Force

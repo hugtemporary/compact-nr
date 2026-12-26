@@ -1,0 +1,116 @@
+@include "common.glsl"
+// O[r][n] = sum over k of A[r][k] * M[n][k] for ${NC*32} outputs n and 64 rows per workgroup, one row per invocation.
+// The weights of a workgroup are the same for every row: scalar loads on AMD.
+// SRC  RAW   rows as stored             POOL  the mean of 2 x 2 pixels of the larger level
+//      POOLFLAT the same into rows in reading order (the bottleneck's tokens)    FLAT  such rows back into blocks
+// END  LIN   as it is                   ACT   the feed-forward's activation
+//      RES   + R[r][n] * gain[n]        NORM  one head of a QKV projection, [q, k, v][32]: q and k to unit length, q scaled
+// WIDE: K of 1024 and more. The FP16 sums are added up in FP32 every 256 steps, so that a long row loses nothing.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { F4 A[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+@if END == "RES" {
+layout(std430, set = 0, binding = 3) readonly buffer ResBuf { Row R[]; };
+@}
+layout(push_constant) uniform PC {
+    uint rows, K, N;            // K in groups of 4, N in rows of 32
+    uint weights, gain;         // groups of four steps of K; the residual's gain in rows, or NORM's temperatures (one per head) in F4
+    uint w, h, bw, sbw;         // POOL: this level, the source's blocks per row
+    float qscale;
+} pc;
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x;
+    if (r >= pc.rows) return;
+@if SRC in ("POOL", "POOLFLAT") {
+@if SRC == "POOL" {
+    const uvec2 p = pixel(r, pc.bw);
+@else
+    const uvec2 p = uvec2(r % pc.w, r / pc.w);
+@}
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    const uint at = cell(p.x * 2u, p.y * 2u, pc.sbw) * pc.K;
+    const uint b = pc.K, c = pc.K * 4u, d = pc.K * 5u;
+@}
+@if SRC == "FLAT" {
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    const uint at = (p.y * pc.w + p.x) * pc.K;
+@}
+@if SRC == "RAW" {
+    const uint at = r * pc.K;
+@}
+    const uint first = gl_WorkGroupID.y * ${NC};      // in rows of 32 outputs
+@for c in NC {
+    F4 acc$c[8];
+@if WIDE {
+    vec4 sum$c[8];
+@}
+    uint w$c = pc.weights + (first + ${c}u) * pc.K;
+@for i in 8 {
+    acc$c[$i] = F4(0.0hf);
+@if WIDE {
+    sum$c[$i] = vec4(0.0);
+@}
+@}
+@}
+    [[dont_unroll]] for (uint k = 0u; k < pc.K; ++k) {
+@if SRC in ("POOL", "POOLFLAT") {
+        const F4 a = (A[at + k] * 0.25hf + A[at + b + k] * 0.25hf) + (A[at + c + k] * 0.25hf + A[at + d + k] * 0.25hf);
+@else
+        const F4 a = A[at + k];
+@}
+@for c in NC {
+@for j in 4 {
+@for i in 8 {
+        acc$c[$i] = fma(F4(a[$j]), Q4[w$c + k].w[$j][$i], acc$c[$i]);
+@}
+@}
+@}
+@if WIDE {
+        if ((k & 63u) == 63u) {
+@for c in NC {
+@for i in 8 {
+            sum$c[$i] += vec4(acc$c[$i]);
+            acc$c[$i] = F4(0.0hf);
+@}
+@}
+        }
+@}
+    }
+    const uint to = r * pc.N + first;
+@if END == "NORM" {
+    const uint head = first / 3u;
+@}
+@for c in NC {
+@if WIDE {
+@for i in 8 {
+    acc$c[$i] = F4(sum$c[$i]);        // K is a multiple of 256
+@}
+@}
+@if END == "NORM" and c < 2 {
+    {
+        // The squares in FP32: a row of 32 values may pass what FP16 holds.
+        float n = 0.0;
+@for i in 8 {
+        n += dot(vec4(acc$c[$i]), vec4(acc$c[$i]));
+@}
+        const float scale = ${"pc.qscale * float(W[pc.gain + head / 4u][head & 3u])" if c == 0 else "1.0"} / max(sqrt(n), 0.0078125);
+@for i in 8 {
+        acc$c[$i] = F4(vec4(acc$c[$i]) * scale);
+@}
+    }
+@}
+@for i in 8 {
+@if END in ("LIN", "NORM") {
+    O[to + ${c}u].v[$i] = acc$c[$i];
+@}
+@if END == "ACT" {
+    O[to + ${c}u].v[$i] = silu(acc$c[$i]);
+@}
+@if END == "RES" {
+    O[to + ${c}u].v[$i] = fma(R[to + ${c}u].v[$i], R1[pc.gain + first + ${c}u].v[$i], acc$c[$i]);
+@}
+@}
+@}
+}

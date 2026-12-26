@@ -1,0 +1,65 @@
+@include "coop.glsl"
+// One group (y) of a grouped feed-forward on 16 pixels (g_mlp.comp): 128 hidden channels at a time through shared memory.
+@set HK = 128 // KF
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { F4 A[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { F4 O[]; };
+layout(push_constant) uniform PC {
+    uint rows, C, K, step_;      // C, K and the distance between groups in groups of 4 channels
+    uint passes;                 // hidden channels / 128
+    uint expand, mid;            // cells
+    float scale1, scale2;
+} pc;
+shared CELL sH[16u * 128u / UNIT];
+
+void main() {
+    const uint row0 = GROUP * 16u, g = gl_WorkGroupID.y;
+    if (row0 >= pc.rows) return;
+    const uint at = row0 * pc.C + g * pc.step_, steps = pc.K / ${KF//4}u, mid = pc.mid + g * ${OC*2}u * pc.passes * ${HK}u * TILE;
+    ACC o[${OC*2}];
+@for c in OC*2 {
+    o[$c] = ACC(0.0);
+@}
+    [[dont_unroll]] for (uint pass = 0u; pass < pc.passes; ++pass) {
+        ACC h[8];
+@for c in 8 {
+        h[$c] = ACC(0.0);
+@}
+        const uint expand = pc.expand + (g * pc.passes + pass) * 8u * steps * TILE;
+        [[dont_unroll]] for (uint k = 0u; k < steps; ++k) {
+            A16 v;
+            coopMatLoad(v, A, at + k * ${KF//4}u, pc.C, ROW);
+            const AT a = operand(v);
+@for c in 8 {
+            {
+                BT b;
+                coopMatLoad(b, WT, expand + (${c}u * steps + k) * TILE, FK, COL);
+                h[$c] = coopMatMulAdd(a, b, h[$c]);
+            }
+@}
+        }
+        if (pass != 0u) barrier();
+@for c in 8 {
+        coopMatStore(silu_operand(h[$c], pc.scale1), sH, ${c}u * (16u / UNIT), 128u / UNIT, ROW);
+@}
+        barrier();
+@for k in HK {
+        {
+            AT a;
+            coopMatLoad(a, sH, ${k}u * FK, 128u / UNIT, ROW);
+@for c in OC*2 {
+            {
+                BT b;
+                coopMatLoad(b, WT, mid + (${c}u * pc.passes * ${HK}u + pass * ${HK}u + ${k}u) * TILE, FK, COL);
+                o[$c] = coopMatMulAdd(a, b, o[$c]);
+            }
+@}
+        }
+@}
+    }
+@for c in OC*2 {
+@if T != "f16" {
+    o[$c] = o[$c] * FA(pc.scale2);
+@}
+    coopMatStore(ACC16(o[$c]), O, row0 * pc.C + g * ${OC*8}u + ${c*4}u, pc.C, ROW);
+@}
+}

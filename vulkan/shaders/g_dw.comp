@@ -1,0 +1,30 @@
+@include "common.glsl"
+// Depthwise 3 x 3 convolution, zeros outside the level. One pixel and 32 channels (y) per invocation. Weights [9][C].
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { Row V[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+layout(push_constant) uniform PC { uint w, h, bw, C, weights; /* C and the weights in rows of 32 channels */ } pc;
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x, first = gl_WorkGroupID.y;
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    F4 d[8];
+@for i in 8 {
+    d[$i] = F4(0.0hf);
+@}
+@for t in 9 {
+    {
+        const uint nx = p.x + $t % 3u - 1u, ny = p.y + $t / 3u - 1u;
+        if (nx < pc.w && ny < pc.h) {
+            const uint n = cell(nx, ny, pc.bw) * pc.C + first, m = pc.weights + ${t}u * pc.C + first;
+@for i in 8 {
+            d[$i] = fma(V[n].v[$i], R1[m].v[$i], d[$i]);
+@}
+        }
+    }
+@}
+@for i in 8 {
+    O[r * pc.C + first].v[$i] = d[$i];
+@}
+}

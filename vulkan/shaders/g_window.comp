@@ -1,0 +1,62 @@
+@include "common.glsl"
+// Cosine attention of one 8 x 8 window and one head (z) per workgroup, one query token per invocation. Q and K come at unit
+// length (g_gemm NORM), so the keys and values of the window are the same buffer rows for every invocation: no shared memory.
+// A window is four blocks of the layout; the shifts are whole blocks. A token outside the level has no key and no value: its
+// weight is that of its bias alone, as in the model, which pads with zeros.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer QkvBuf { Row Q[]; };    // [pixel][head][q, k, v]
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+layout(push_constant) uniform PC {
+    uint w, h, bw, heads;
+    uint shift_x, shift_y;      // in blocks
+    uint bias;                  // [head][64 queries][64 keys]
+} pc;
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, head = gl_WorkGroupID.z;
+    const uvec2 corner = gl_WorkGroupID.xy * 2u - uvec2(pc.shift_x, pc.shift_y);   // may wrap below 0: fails the tests
+    const uvec2 own = corner + uvec2((t >> 4u) & 1u, t >> 5u);
+    const uvec2 mine = own * 4u + uvec2(t & 3u, (t >> 2u) & 3u);
+    if (mine.x >= pc.w || mine.y >= pc.h) return;
+    const uint row = ((own.y * pc.bw + own.x) << 4u) + (t & 15u), stride = pc.heads * 3u;
+    F4 q[8], o[8];
+@for i in 8 {
+    q[$i] = Q[row * stride + head * 3u].v[$i];
+    o[$i] = F4(0.0hf);
+@}
+    F1 total = 0.0hf;
+    const uint bias = pc.bias + (head * 64u + t) * 16u;
+    [[dont_unroll]] for (uint b = 0u; b < 4u; ++b) {
+        const uvec2 other = corner + uvec2(b & 1u, b >> 1u);
+        const uint base = ((other.y * pc.bw + other.x) << 4u) * stride + head * 3u;
+        [[dont_unroll]] for (uint line = 0u; line < 4u; ++line) {
+            F4 s = F4(0.0hf);
+            const bool in_y = other.y * 4u + line < pc.h && other.y < 0x40000000u, in_x = other.x < 0x40000000u;
+@for j in 4 {
+            const uint k$j = base + (line * 4u + $j) * stride;
+            const bool ok$j = in_y && in_x && other.x * 4u + $j < pc.w;
+            if (ok$j) {
+                F4 a = q[0] * Q[k$j + 1u].v[0];
+@for i in 1..8 {
+                a = fma(q[$i], Q[k$j + 1u].v[$i], a);
+@}
+                const f16vec2 c = a.xy + a.zw;
+                s[$j] = c.x + c.y;
+            }
+@}
+            const F4 e = attention_exp(s + W[bias + b * 4u + line], 0.044921875hf, 1.30078125hf, 1.03125hf, 1.5693359375hf, 5u);
+            total += (e.x + e.y) + (e.z + e.w);
+@for j in 4 {
+            if (ok$j) {
+@for i in 8 {
+                o[$i] = fma(F4(e[$j]), Q[k$j + 2u].v[$i], o[$i]);
+@}
+            }
+@}
+        }
+    }
+    const F1 inverse = 1.0hf / max(total, 0.00006103515625hf);
+@for i in 8 {
+    O[row * pc.heads + head].v[$i] = o[$i] * inverse;
+@}
+}

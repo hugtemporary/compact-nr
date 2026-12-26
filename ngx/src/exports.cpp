@@ -149,7 +149,7 @@ NgxResult __cdecl NVSDK_NGX_D3D12_GetScratchBufferSize(int, const NVSDK_NGX_Para
     });
 }
 
-// [sdk] The engine is a CUDA program: an NVIDIA adapter, or "adapter unsupported".
+// [sdk] Without the Vulkan backend the engine is a CUDA program: an NVIDIA adapter, or "adapter unsupported".
 NgxResult __cdecl NVSDK_NGX_D3D12_GetFeatureRequirements(IDXGIAdapter* adapter, const void*,
                                                          NgxFeatureRequirement* out) {
     return boundary<NgxResult>("NVSDK_NGX_D3D12_GetFeatureRequirements", NGX_FAIL, [&]() -> NgxResult {
@@ -157,7 +157,11 @@ NgxResult __cdecl NVSDK_NGX_D3D12_GetFeatureRequirements(IDXGIAdapter* adapter, 
         uint32_t supported = 0;
         if (adapter) {
             DXGI_ADAPTER_DESC desc{};
+#ifndef NR_WITH_VULKAN   // with the Vulkan backend inside, every adapter is taken; one it cannot run on gets its picture back
             if (SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId != 0x10DE) supported = 4;
+#else
+            (void)desc;
+#endif
         }
         return requirement(out, supported);
     });

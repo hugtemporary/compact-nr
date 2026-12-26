@@ -1,0 +1,20 @@
+@include "common.glsl"
+// Decoder entry of the levels with 64 channels and more: bilinear upsampling of the projected smaller level + skip * gain.
+// One pixel and 32 channels (y) per invocation.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { Row A[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { Row O[]; };
+layout(std430, set = 0, binding = 4) readonly buffer SkipBuf { Row S[]; };
+layout(push_constant) uniform PC { uint w, h, bw, sw, sh, sbw, C, skip_gain; /* C and the gain in rows of 32 channels */ } pc;
+@include "merge.glsl"
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x, first = gl_WorkGroupID.y;
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    const uvec4 u = up_cells(p, pc.sw, pc.sh, pc.sbw).at * pc.C + first;
+@for i in 8 {
+    O[r * pc.C + first].v[$i] = fma(S[r * pc.C + first].v[$i], R1[pc.skip_gain + first].v[$i],
+        A[u.x].v[$i] * 0.5625hf + (A[u.y].v[$i] + A[u.z].v[$i]) * 0.1875hf + A[u.w].v[$i] * 0.0625hf);
+@}
+}

@@ -1,6 +1,7 @@
 #!/bin/sh
 # The testers' kits (DECISIONS D30, O22):  sh tools/make_kit.sh [pack.zip]            the RTX 20 kit
 #                                         sh tools/make_kit.sh --cards [engine.dll]   the kit for any RTX card
+#                                         sh tools/make_kit.sh --amd                  the kit for an AMD card
 #   RTX 20   native/out/kit_rtx20/ and .zip. Builds the SM75-only DLL (compact_nr_sm75.dll) with every launchable
 #            variant of the candidate pack embedded, so that the plan the tuner finds on the card runs with no second
 #            build. No weights: the tester has his own. Needs CUDA_PATH; about two minutes.
@@ -10,13 +11,24 @@
 #            compact-nr.dll, and adds card_test.py, the one command that runs every step and writes one file. No weights
 #            file is needed beside that DLL. The pack's variants are inside it when it was built with NR_PTX_VARIANTS
 #            (README, "Build"), as the released one is: a plan that names one the DLL does not have runs the default.
-# In the folder: the DLL, card.py, tune_card.py with its three files and the pack, selftest.py, dropin_pack.py, the
+#   --amd    native/out/kit_amd/ and .zip: vulkan_card_test.exe (vulkan\\build.ps1 -CardTest -Weights <byte form of the
+#            released weights>, vulkan/out), which holds the model and needs neither Python nor a file beside it, the
+#            README and the licence. For AMD cards (DECISIONS D54); it runs on any card with Vulkan 1.3.
+# In the folder of the first two: the DLL, card.py, tune_card.py with its three files and the pack, selftest.py, dropin_pack.py, the
 # README, and nr-dropin's two notices (its kernels are inside the DLL).
 # The pack: tools/ptx/candidates.py makes one (needs ptxas); native/out/pack_rtx20.zip.
 # Nothing is sent from here.
 set -e
 cd "$(dirname "$0")/.."; R="$(pwd)"
 PY=.venv/Scripts/python.exe; [ -x "$PY" ] || PY=python
+if [ "$1" = "--amd" ]; then
+  E=vulkan/out/vulkan_card_test.exe; N=kit_amd; K=native/out/$N
+  [ -f "$E" ] || { echo "no $E: vulkan\\build.ps1 -CardTest -Weights <weights>"; exit 2; }
+  mkdir -p "$K"; cp "$E" LICENSE "$K/"; cp tools/kit_amd_readme.txt "$K/README.txt"
+  $PY -c "import shutil, sys; shutil.make_archive('native/out/' + sys.argv[1], 'zip', 'native/out', sys.argv[1])" $N
+  ls -la "$K" native/out/$N.zip | awk '{print $5, $9}'
+  exit 0
+fi
 if [ "$1" = "--cards" ]; then
   N=kit_cards; K=native/out/$N; README=tools/kit_cards_readme.txt; P=native/out/pack_rtx20.zip
   E="${2:-ngx/out/onefile_model/nvngx_dlssnr.dll}"

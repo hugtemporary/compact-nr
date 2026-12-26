@@ -12,7 +12,7 @@ result goes to the owning document and the ledger. Decisions: [DECISIONS.md](DEC
    pairs. Gives the default preset (§D47).
 3. **QAT** at that preset: first the calibration as §Q4 has it (history, three sizes), then training for this engine's
    rounding (§D29, §D49), judged on both paths and by eye: the user preferred FP8's texture to FP16's; then the 16-channel network (§D46, §O20).
-4. **AMD**, in the background from now on, on the branch `amd`: Vulkan, FP16 first (KERNELS §K8, §D26). Testers are expected.
+4. **AMD**, in the background: the Vulkan backend is in the DLL (VULKAN, §D56) and has run on no AMD card.
 
 ## The loader (INTEGRATION §I20, DECISIONS §D50, §D52)
 
@@ -20,8 +20,8 @@ It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test1`, for th
 
 - Reading the reports that testers send.
 - A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
-  (ledger, 2026-12-25). The user remembers the same in LarpMoreBetter without anything of ours: the host's, not to be looked
-  for here. Not measured without the loader (`run.ps1 -NoMods`); the testers' notice says to restart.
+  (ledger, 2026-12-25). The user remembers the same without anything of ours: the host's. Not measured without the loader
+  (`run.ps1 -NoMods`); the testers' notice says to restart.
 - Vectors from FSR and XeSS (`ffxDispatch`, `xessD3D12Execute`), for a host or a card without DLSS; HDR10 output.
 - One file: the loader linked into the network's DLL, so that a single one goes into `mods` (§D41, §D53).
 - A mouse and a gamepad on the panel. A second host: Vodka loads a `mods` folder too.
@@ -51,7 +51,7 @@ It runs in the released LarpMoreBetter 0.8.1; pre-release `v0.2.0-test1`, for th
 - **An RTX 30**: an RTX 3060 ran the quick card test (15.5 ms, NATIVE §N20). To ask of it: `python card_test.py` without
   `--quick` (variants and tuner), and the game. **An RTX 40**: never run. The kit: `native/out/kit_cards.zip`
   (`sh tools/make_kit.sh --cards`; NATIVE §N16), also the folder `card-test` of the pre-release's package.
-- **AMD cards**, one per generation (§D26, §O13).
+- **AMD cards**, one per generation (§D26, §O13). Kit: `sh tools/make_kit.sh --amd`; then §D56's open points.
 
 ## Open questions
 

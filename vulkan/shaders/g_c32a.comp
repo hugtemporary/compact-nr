@@ -1,0 +1,84 @@
+@include "common.glsl"
+// First half of a 32-channel DWConv block, everything in registers, one pixel per invocation:
+//   source -> feed-forward -> X = state behind it, V = value projection of it (what the depthwise convolution reads).
+// MODE  FEAT    the lift of the frame's 16 features; FEATHALF: of a picture twice the network's size
+//       POOL    the mean of 2 x 2 pixels of the larger level
+//       RAW     the state as stored
+//       MERGE   bilinear upsampling of the smaller level + skip * gain; MERGEG: with a gain on the smaller level too
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 2) writeonly buffer StateBuf { Row X[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer ValueBuf { Row V[]; };
+layout(push_constant) uniform PC {
+    uint w, h, bw;             // this level
+    uint sw, sh, sbw;          // the source's level
+    uint ffn1, ffn2, gain, value, lift, skip_gain, low_gain;    // weights: tiles, but the gains and the lift rows
+} pc;
+@if MODE == "FEAT" {
+@set HALF = 0
+@}
+@if MODE == "FEATHALF" {
+@set HALF = 1
+@}
+@if MODE in ("FEAT", "FEATHALF") {
+@include "features.glsl"
+@else
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { Row A[]; };
+@if MODE in ("MERGE", "MERGEG") {
+layout(std430, set = 0, binding = 4) readonly buffer SkipBuf { Row S[]; };
+@include "merge.glsl"
+@}
+@}
+@include "g_ffn32.glsl"
+
+void main() {
+    const uint r = GROUP * 64u + gl_LocalInvocationID.x;
+    const uvec2 p = pixel(r, pc.bw);
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    F4 x[8];
+@if MODE in ("FEAT", "FEATHALF") {
+    F4 f[4];
+    features(r, p, f);
+@for i in 8 {
+    x[$i] = f[0].x * T32[pc.lift].w[0][$i];
+@}
+@for k in 1..16 {
+@for i in 8 {
+    x[$i] = fma(F4(f[${k//4}][${k%4}]), T32[pc.lift].w[$k][$i], x[$i]);
+@}
+@}
+@}
+@if MODE == "RAW" {
+@for i in 8 {
+    x[$i] = A[r].v[$i];
+@}
+@}
+@if MODE == "POOL" {
+    // The 2 x 2 pixels lie in one block of the larger level: rows c, c + 1, c + 4, c + 5.
+    const uint c = cell(p.x * 2u, p.y * 2u, pc.sbw);
+@for i in 8 {
+    x[$i] = (A[c].v[$i] * 0.25hf + A[c + 1u].v[$i] * 0.25hf) + (A[c + 4u].v[$i] * 0.25hf + A[c + 5u].v[$i] * 0.25hf);
+@}
+@}
+@if MODE in ("MERGE", "MERGEG") {
+    const uvec4 u = up_cells(p, pc.sw, pc.sh, pc.sbw).at;
+@for i in 8 {
+    {
+        F4 v = A[u.x].v[$i] * 0.5625hf + (A[u.y].v[$i] + A[u.z].v[$i]) * 0.1875hf + A[u.w].v[$i] * 0.0625hf;
+@if MODE == "MERGEG" {
+        v *= R1[pc.low_gain].v[$i];
+@}
+        x[$i] = fma(S[r].v[$i], R1[pc.skip_gain].v[$i], v);
+    }
+@}
+@}
+    ffn32(x);
+    F4 v[8];
+@for i in 8 {
+    X[r].v[$i] = x[$i];
+    v[$i] = F4(0.0hf);
+@}
+    linear32(x, pc.value, v);
+@for i in 8 {
+    V[r].v[$i] = v[$i];
+@}
+}

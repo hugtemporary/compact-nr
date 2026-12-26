@@ -1,0 +1,121 @@
+@include "coop.glsl"
+// O[r][n] = sum over k of A[r][k] * M[n][k]: 16 rows and ${NC*16} outputs per workgroup. SRC and END as in g_gemm.comp.
+@set GATHER = SRC != "RAW"
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { F4 A[]; };
+@if END == "NORM" {
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { QCELL O[]; };
+@else
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { F4 O[]; };
+@}
+@if END == "RES" {
+layout(std430, set = 0, binding = 3) readonly buffer ResBuf { F4 R[]; };
+@}
+layout(push_constant) uniform PC {
+    uint rows, K, N;            // K and N in groups of 4
+    uint weights, gain;         // cells; the residual's gain as 16 equal rows of N, or NORM's temperatures, in F4
+    uint w, h, bw, sbw;         // gathered sources and NORM: this level (w = 0: rows without places), the source's blocks per row
+    float qscale, scale;
+} pc;
+@if GATHER {
+shared F4 sA[16 * ${KF//4}];
+F4 fetch(uint r, uint k) {
+@if SRC == "POOLFLAT" {
+    const uvec2 p = uvec2(r % pc.w, r / pc.w);
+@else
+    const uvec2 p = pixel(r, pc.bw);
+@}
+    if (p.x >= pc.w || p.y >= pc.h) return F4(0.0hf);
+@if SRC == "FLAT" {
+    return A[(p.y * pc.w + p.x) * pc.K + k];
+@else
+    const uint at = cell(p.x * 2u, p.y * 2u, pc.sbw) * pc.K + k;
+    return (A[at] * 0.25hf + A[at + pc.K] * 0.25hf) + (A[at + pc.K * 4u] * 0.25hf + A[at + pc.K * 5u] * 0.25hf);
+@}
+}
+@}
+@if END == "NORM" {
+shared F4 sN[16 * 24];
+@}
+
+void main() {
+    const uint row0 = GROUP * 16u, first = gl_WorkGroupID.y * ${NC}u;     // in fragments of 16 outputs
+    if (row0 >= pc.rows) return;
+    ACC acc[$NC];
+@for c in NC {
+    acc[$c] = ACC(0.0);
+@}
+    const uint steps = pc.K / ${KF//4}u;
+    [[dont_unroll]] for (uint k = 0u; k < steps; ++k) {
+        A16 x;
+@if GATHER {
+        if (k != 0u) barrier();
+        for (uint e = LANE; e < ${16*KF//4}u; e += SG) sA[e] = fetch(row0 + e / ${KF//4}u, k * ${KF//4}u + e % ${KF//4}u);
+        barrier();
+        coopMatLoad(x, sA, 0u, ${KF//4}u, ROW);
+@else
+        coopMatLoad(x, A, row0 * pc.K + k * ${KF//4}u, pc.K, ROW);
+@}
+        const AT a = operand(x);
+@for c in NC {
+        {
+            BT b;
+            coopMatLoad(b, WT, pc.weights + ((first + ${c}u) * steps + k) * TILE, FK, COL);
+            acc[$c] = coopMatMulAdd(a, b, acc[$c]);
+        }
+@}
+    }
+@if END == "NORM" {
+@for c in NC {
+    coopMatStore(ACC16(acc[$c]), sN, ${c*4}u, 24u, ROW);
+@}
+    barrier();
+    // One row of q, k or v at a time and per lane; the scale of the weights falls out of the unit length but for v.
+    const uint head = first / 6u;
+    for (uint e = LANE; e < 48u; e += SG) {
+        const uint r = row0 + e % 16u, kind = e / 16u, at = (e % 16u) * 24u + kind * 8u;
+        const uvec2 p = pixel(r, pc.bw);
+        const bool inside = r < pc.rows && (pc.w == 0u || (p.x < pc.w && p.y < pc.h));
+        float n = 0.0;
+@for i in 8 {
+        n += dot(vec4(sN[at + $i]), vec4(sN[at + $i]));
+@}
+        float s = pc.scale;
+        if (kind < 2u) s /= max(sqrt(n) * pc.scale, 0.0078125);
+        if (kind == 0u) s *= pc.qscale * float(W[pc.gain + head / 4u][head & 3u]);
+        if (!inside) s = 0.0;
+@if T == "e4m3" and KF == 16 {
+        const uint to = (r * pc.N + head * 24u + kind * 8u) / 2u;
+@for i in 4 {
+        O[to + ${i}u] = inside ? cells(F4(vec4(sN[at + ${2*i}u]) * s), F4(vec4(sN[at + ${2*i+1}u]) * s)) : uvec2(0u);
+@}
+@else
+        const uint to = r * pc.N + head * 24u + kind * 8u;
+@for i in 8 {
+        O[to + ${i}u] = inside ? ${"rounded" if T == "q16" else "F4"}(F4(vec4(sN[at + ${i}u]) * s)) : F4(0.0hf);
+@}
+@}
+    }
+@else
+@for c in NC {
+    {
+        const uint to = row0 * pc.N + (first + ${c}u) * 4u;
+@if T != "f16" {
+        acc[$c] = acc[$c] * FA(pc.scale);
+@}
+@if END == "ACT" {
+        const ACC16 v = silu_acc(acc[$c]);
+@}
+@if END == "LIN" {
+        const ACC16 v = ACC16(acc[$c]);
+@}
+@if END == "RES" {
+        ACC16 r, g;
+        coopMatLoad(r, R, to, pc.N, ROW);
+        coopMatLoad(g, W, pc.gain + (first + ${c}u) * 4u, pc.N, ROW);
+        const ACC16 v = residual(ACC16(acc[$c]), r, g);
+@}
+        coopMatStore(v, O, to, pc.N, ROW);
+    }
+@}
+@}
+}
