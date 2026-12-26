@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..eacc332 100644
+index 25f8092..1624ad3 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5517 @@
+@@ -1,591 +1,5520 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -1225,7 +1225,9 @@ index 25f8092..eacc332 100644
 +        check(cudaGetDeviceProperties(&props, resources_.device), "query CUDA device");
 +        sm_ = props.major * 10 + props.minor;
 +        // compact_nr.plan (plan.cuh): tuning switches found by measurement on this card, taken where the environment sets none.
-+        plan_.load(props.name, props.multiProcessorCount, width, height, choice.plan);   // r5/tune-core: or the text of nr_create_ex
++        const char* half_asked = std::getenv("NR_RESOLUTION");   // the built-in lines (builtin_plan.cuh) are for a network at the picture's size
++        const bool halved = choice.half || (half_asked && std::strcmp(half_asked, "half") == 0);
++        plan_.load(props.name, props.multiProcessorCount, width, height, choice.plan, halved ? 0 : sm_);   // r5/tune-core: or the text of nr_create_ex
 +        choice_.plan = nullptr;   // r5/tune-core: the caller's text is not kept
 +        // Development only: NR_ALLOW_NEWER_SM=1 lets the SM75 code run on a newer card (JIT from the embedded PTX),
 +        // so kernels can be iterated without a Turing GPU. Timings taken that way do not describe Turing.
@@ -1366,6 +1368,7 @@ index 25f8092..eacc332 100644
 +        const char* global_jobs = plan_.env("NR_GLOBAL_JOBS");
 +        global_jobs_on_ = !(global_jobs && std::strcmp(global_jobs, "0") == 0);
 +        check(cudaDeviceGetAttribute(&sms_, cudaDevAttrMultiProcessorCount, resources_.device), "query the SM count");
++        if (const int assumed = nrplan::assumed_sms()) sms_ = assumed;   // NR_PLAN_SMS (builtin_plan.cuh)
 +        check(cudaDeviceGetAttribute(&registers_per_sm_, cudaDevAttrMaxRegistersPerMultiprocessor, resources_.device), "query the register file");
 +        // NR_GLOBAL_TEAMS (bit mask, default 3): 1 expand as one CTA per SM with a fixed, equal share of the work, 2 QKV by
 +        // workers that draw their jobs (global_fm.cuh). 0: both as plain grids, bit for bit the same output.

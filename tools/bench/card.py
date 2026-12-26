@@ -42,6 +42,7 @@ RUNS = [
     # first, so that a test that is stopped has answered the largest questions
     ("default",   {},                         "always", "frame", "the working size the network was made with (1920x1152 for a 1080p picture)"),
     ("small",     {"NR_PADDING": "small"},    "always", "frame", "1920x1088: what nr-dropin calls padding = small (changes the picture a little)"),
+    ("builtin",   {"NR_PLAN": None},          "fp16",   "frame", "the settings the DLL has inside for an RTX 20 with this many units, as a game gets them (same picture; with a compact_nr.plan: that file)"),
     ("ptx12",     {"NR_PTX": "12"},           "fp16",   "frame", "the levels of 512 and 256 channels on nr-dropin's kernels, in bands since 26 December"),
     ("nodes",     {"NR_NODES": "1"},          "always", "log",   "the time of every kernel of the frame, each alone"),
     ("nodes12",   {"NR_NODES": "1", "NR_PTX": "12"},  "fp16", "log", "the same with ptx12's kernels"),
