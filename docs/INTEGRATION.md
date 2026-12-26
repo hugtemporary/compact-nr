@@ -562,7 +562,7 @@ after a change in `ngx\src` only). Output `ngx\out\onefile\nvngx_dlssnr.dll`: fo
 `compact_nr_sm75.dll` in the test host on machine A and has never run on a Turing card.
 
 **With the model inside.** `ngx\build.ps1 -OneFile -Weights <file> [-Relink]` links that weight file and, when they lie
-beside it, its `.qcal` and `.gcal` into the DLL as resources: `ngx\out\onefile_model\nvngx_dlssnr.dll`, 163 MB with the
+beside it, its `.qcal`, `.gcal` and `.i8cal` into the DLL as resources: `ngx\out\onefile_model\nvngx_dlssnr.dll`, 163 MB with the
 one weight file of NATIVE §N11. The engine reads them when there is no file at the weights' path, so a
 `model_dwconv.fp16` beside the DLL, or `NR_NGX_WEIGHTS`, still wins, with its own calibration files. The layer's log
 then says "the model inside this DLL is used". Tested alone in an empty folder on both routes, under the name

@@ -35,7 +35,7 @@ force a backend for testing.
 | Vendor | Test | Backend |
 |---|---|---|
 | NVIDIA | compute capability ≥ 8.9 | V1: FP8 E4M3 |
-| NVIDIA | compute capability 8.0–8.7 | V2: FP16, `m16n8k16` |
+| NVIDIA | compute capability 8.0–8.7 | V2: INT8 products by stage (KERNELS §K9), else FP16 `m16n8k16` |
 | NVIDIA | compute capability 7.5 | V2: FP16, `m16n8k8` |
 | other | Vulkan lists 16x16x16 FP8 matrices (RDNA4) | V1 AMD (VULKAN §V2) |
 | other | Vulkan lists 16x16x16 FP16 matrices (RDNA3) | V2 AMD, matrices |
@@ -54,17 +54,10 @@ the next frame's history. `Reset` drops the history.
 OpenDLSS does this in `velocity_unpack.comp`, `nr_preprocess.comp` and `nr_composite.comp`, described in its
 `docs/frame.md`. Note that its temporal loop lives in its demo, not in its engine: we have to own it.
 
-## A5. Open structural choice: how NVIDIA kernels are launched
+## A5. How NVIDIA kernels are launched
 
-OpenDLSS runs a Vulkan engine and launches PTX through `VK_NV_cuda_kernel_launch`. It requires an Ada or newer
-GPU and also `VK_NV_cooperative_matrix2` and `VK_EXT_shader_float8`. Whether that launch extension exists on
-Turing and Ampere drivers decides how V2 is built:
-
-- If it does, V2 reuses the same engine with different kernels.
-- If it does not, V2 loads its PTX through the CUDA driver API instead, importing the host's D3D12 resources as
-  external memory.
-
-This is §O4 and must be answered before V2 design starts.
+Every NVIDIA path runs under the CUDA runtime and driver API and imports the host's D3D12 resources as external memory (DECISIONS §D28, §O4).
+OpenDLSS launches its PTX from a Vulkan engine instead, through `VK_NV_cuda_kernel_launch`, on Ada and newer.
 
 ## A6. Toolchain
 
@@ -86,7 +79,7 @@ On the development machine as of 2026-12-22:
 | CUDA Toolkit | 13.5.1 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5`; `nvcc` targets `sm_75` |
 | GPU | RTX 5060 Laptop, 8 GB, driver 621.47 (Blackwell: V1 path); all four Vulkan extensions OpenDLSS needs are exposed |
 
-V2 cannot be validated on real hardware here. It needs an RTX 20 or 30 card, or a tester who has one.
+V2 cannot be validated on real hardware here: it needs a tester.
 
 ## A7. Target source tree
 
@@ -120,7 +113,7 @@ Build output goes to `build/`, which is not tracked.
 | Path | What it is |
 |---|---|
 | `native/` | The engine (`compact_nr.dll`): the model author's CUDA engine (NATIVE §N1) with this project's work on top: FP8 E4M3 kernels for SM89+ (`onepass32.cuh`, `features16.cuh`, `pair.cuh`, `mid.cuh`, `global_fm.cuh`, `window_e4.cuh`, `fp8.cuh`, `fused.cuh`, and since round 4 `flow.cuh`, `edges32.cuh`, `feat32.cuh`, `duo32.cuh`, `level.cuh`, `dwb.cuh`, `global_plan.cuh`; §N15), FP16 kernels for the V2 path (`onepass32_f16.cuh`, `mid16.cuh`, `global16.cuh`; NATIVE §N13, §N17), and since the merge swarm (§N17) `ptx.cuh` (nr-dropin's PTX kernels), `plan.cuh` (the plan file), `halfres.cuh`, `options.cuh`, `fallback.cuh`, `selftest.cuh`, since merge swarm 2 (§N18) `ptx32.cuh` and `ptx8.cuh` (this project's side of nr-dropin's 32-channel and FP8 stages), since round 5 (§N21) the 16-channel ends (`narrow_file.cuh`, `narrow_host.cuh`, `narrow16.cuh`, `enc16.cuh`, `last16.cuh`; V2: `narrow16_f16.cuh`, `narrow16_host.cuh`), `regs.cuh`, `variants.cuh`, `pace.cuh`, resampling, node timing, the log file (`log.cuh`, §N14). **The author's own files are not tracked**: `tools/engine_patch.py apply <archive>` puts them in from the author's archive and applies `native/patches/engine.patch`; after changing one of them, `tools/engine_patch.py make <archive>` refreshes the patch (commit the patch). Builds one DLL with SM75, SM80, SM89 and SM120 images (§N8); `build.ps1 -Sm75Only` gives the SM75-only DLL |
-| `native/out/` | Untracked: built DLLs, the weights (`model_dwconv.fp16`, `.qcal`, `.gcal`), captured sequences (`seq/`), the gate's cache, examples |
+| `native/out/` | Untracked: built DLLs, the weights (`model_dwconv.fp16`, `.qcal`, `.gcal`, `.i8cal`), captured sequences (`seq/`), the gate's cache, examples |
 | `vendor/nr-dropin/` | Tracked third-party source, MIT (DECISIONS §D28, REFERENCES §R6): nr-dropin's PTX kernel generators, SM75 autotuner and weight-pack loader, written by `tools/vendor_nr_dropin.py`. Its Vulkan engine is not here |
 | `ngx/` | Our `nvngx_dlssnr.dll`: the 55 NGX exports on top of the engine's adapter, and its test host (INTEGRATION §I14, §I16). `build.ps1 -OneFile`: the engine inside the same DLL (`out/onefile/`, §I19; with `-Sm75Only`: `out/onefile_sm75/`); `run_tests.sh` (groups `two`, `one`, `alone`, `missing`, `path`, `faults`, `final`, `one75`) |
 | `vulkan/`, `tools/vulkan/` | The Vulkan backend and its tools (VULKAN) |

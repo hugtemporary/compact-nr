@@ -19,6 +19,7 @@ Decisions: [DECISIONS.md](DECISIONS.md).
 
 It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test2`) and ran in 0.8.1. Left:
 
+- Playing the package of 2026-12-27 with INT8: it has run its offline test only.
 - Reading testers' reports.
 - A change of the DLSS mode during play leaves the game at 5 to 7 fps on machine A until it is restarted, network on or off
   (ledger, 2026-12-25). The user saw it without ours too: the host's. Not measured without the loader

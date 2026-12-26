@@ -22,7 +22,7 @@ Four execution variants, selected at run time from the hardware:
 | Variant | Hardware | Precision | Key instruction |
 |---|---|---|---|
 | **V1 NVIDIA** | SM ≥ 89 (RTX 40/50) | FP8 E4M3 end to end, FP16 accumulation | `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` |
-| **V2 NVIDIA** | SM 75 to 87 (RTX 20/30) | FP16 end to end | `m16n8k8…f16` on SM75, `m16n8k16…f16` on SM80–87 |
+| **V2 NVIDIA** | SM 75 to 87 (RTX 20/30) | FP16; on SM80–87 INT8 products by stage (KERNELS §K9) | `m16n8k8…f16` on SM75; `m16n8k32…s8`, `m16n8k16…f16` on SM80–87 |
 | **V1 AMD** | RDNA4 (RX 9000) | quantized fast path | `VK_KHR_cooperative_matrix` |
 | **V2 AMD** | RDNA3 (RX 7000) and RDNA2 (RX 6000) | FP16 fallback | AMD-specific kernels where they exist |
 

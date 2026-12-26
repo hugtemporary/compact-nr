@@ -74,7 +74,8 @@ level (0.03 ms on machine A, most of the error, FAIL on colour bars). FP16 stays
   largest value on 32 frames times a room of 1.2 to 3. The room is what matters: with the clip at the peak the error on a game outside the
   calibration was nine times larger. The weights are rounded at load from the shipped ones, a scale per row.
 - Against FP16 at 1080p: MSE 1.7e-5 to 2.4e-5 on real frames, where FP8 has 0.95e-4 to 1.4e-4; 0.4 codes lighter on the sequences, about 1 in
-  bright areas. The gate's verdict is WORSE, because it compares shifts with the FP8 path's.
+  bright areas. The gate's verdict is WORSE, because it compares shifts with the FP8 path's:
+  `gate.py <dll> --no-fp16-check --env NR_FP16=1,NR_INT8=111`.
 
 ## Q7. What is in place without QAT (2026-12-22)
 
