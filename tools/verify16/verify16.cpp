@@ -1,5 +1,6 @@
 // Data-race check of the banded graph of the FP16 path (NATIVE N17; written by track t8 of the merge):
-//   verify16.exe <dll> <W> <H>          with NR_V2_FLOW=0 and the FP16 path selected in the environment (NR_FP16=1, or the
+//   verify16.exe <dll> <W> <H>          with NR_V2_FLOW=6 (with 0 the engine reserves one level's window
+//                                       scratch for all: conflicts that no frame has) and the FP16 path selected in the environment (NR_FP16=1, or the
 //                                       SM75-only DLL with NR_ALLOW_NEWER_SM=1)
 // The byte ranges every launch reads and writes in the engine's buffers, written by hand from the kernels' index arithmetic
 // (onepass32_f16.cuh, mid16.cuh, resample.cuh) and taken from the launch's final arguments, not from flow.cuh's plan, against

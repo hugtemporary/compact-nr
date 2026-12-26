@@ -175,17 +175,19 @@ struct Fallback {
     }
 
     static std::string name(const Choice& c, bool best_fp8) {
-        return std::string(!c.fp16 && best_fp8 ? "the FP8 path" : "the FP16 path") + (c.half ? " at half resolution" : "");
+        return std::string(!c.fp16 && best_fp8 ? "the FP8 path" : "the FP16 path") + (c.no_int8 ? " without INT8" : "") + (c.half ? " at half resolution" : "");
     }
 
     // nr_create with NR_FALLBACK: the first rung that can be made.
     static std::unique_ptr<Engine> create(const wchar_t* weights, int device, unsigned width, unsigned height, int level, const char* plan = nullptr) {
-        bool best_fp8 = false;
+        bool best_fp8 = false, int8 = false;   // int8: the FP16 path runs stages on INT8 by default (int8_host.cuh)
 #ifndef NR_SM75_ONLY
         {
             cudaDeviceProp props{};
             const char* fp16 = std::getenv("NR_FP16");
             best_fp8 = cudaGetDeviceProperties(&props, device) == cudaSuccess && props.major * 10 + props.minor >= 89 && !(fp16 && std::strcmp(fp16, "1") == 0);
+            const char* asked = std::getenv("NR_INT8");
+            int8 = asked ? std::atoi(asked) != 0 : props.major * 10 + props.minor >= 80 && props.major * 10 + props.minor < 89;
             cudaGetLastError();
         }
 #endif
@@ -194,6 +196,7 @@ struct Fallback {
         std::vector<Choice> rungs;
         for (int path = 0; path < (best_fp8 ? 2 : 1); ++path) {
             rungs.push_back(Choice{path == 1, false});
+            if (int8 && (path == 1 || !best_fp8)) { rungs.push_back(Choice{path == 1, false}); rungs.back().no_int8 = true; }
             if (halves) rungs.push_back(Choice{path == 1, true});
         }
         std::string reasons;

@@ -244,7 +244,7 @@ void Feature::fail(const char* what) {
 
 uint64_t Feature::marker_seen() const { return marker_now ? *marker_now : 0; }
 
-// The text is nr_path's (native/nr.h): "V1, FP8 E4M3 (m16n8k32)", "V2, FP16 (...)", either with ", network at half
+// The text is nr_path's (native/nr.h): "V1, FP8 E4M3 (m16n8k32)", "V2, FP16 (...)" with ", INT8 products (...)" on an RTX 30, either with ", network at half
 // resolution" behind it, or "none: every frame is a copy of the input (<why>)" for the last rung of the engine's chain.
 void Feature::read_path() {
     if (!api || !bridge || poisoned) return;

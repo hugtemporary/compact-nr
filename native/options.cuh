@@ -7,6 +7,7 @@ struct Choice {
     bool half = false;    // half resolution (what NR_RESOLUTION=half asks for)
     int rung = 0;         // its place in the chain
     bool hooks = false;   // the forced failures of NR_FAIL_AT apply to it (engines made by the chain only)
+    bool no_int8 = false; // every stage of the FP16 path in FP16 (what NR_INT8=0 asks for)
     const char* plan = nullptr;   // a plan as text in place of the file (nr_create_ex); read once, at the start of creation
 };
 

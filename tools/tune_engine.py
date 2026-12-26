@@ -58,7 +58,7 @@ Method:
     shapes, bands, and which of two equivalent kernels runs a stage. Nothing with a quality cost is ever tried.
   - One exception, on cards that run INT8 (RTX 30; DECISIONS D58): NR_INT8, which stages of the network run on INT8 instead of
     FP16. Every stage has passed the quality gate; a setting with other stages than the incumbent's must give a picture close to
-    its (mean difference below 2 codes), one with the same stages the same bytes.
+    its (mean difference below 2 codes) and the bytes of an engine with those stages and no other switch.
 """
 import argparse, contextlib, ctypes as C, hashlib, itertools, json, math, os, random, re, shlex, shutil, signal, statistics, struct, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -76,8 +76,8 @@ U, U64, P = C.c_uint32, C.c_uint64, C.c_void_p
 #   path     "fp8" (V1; NATIVE N15) or "fp16" (V2; NATIVE N13, N17)
 #   values   what to try; the first one is the engine's default (not tried)
 #   quick    the values of --quick: what the notes of the rounds leave open, for a shared card or a first look
-INT8_ALL = 1                                                     # the engine's default on an RTX 30: Engine::i8_stages (native/int8_host.cuh)
-INT8_VALUES = [INT8_ALL, 0] + [INT8_ALL & ~(1 << b) for b in range(7) if INT8_ALL >> b & 1 and INT8_ALL & ~(1 << b)]
+INT8_DEFAULT = 111                                               # on an RTX 30: Engine::i8_default (native/int8_host.cuh)
+INT8_VALUES = [INT8_DEFAULT, 0] + [INT8_DEFAULT ^ (1 << b) for b in range(7) if INT8_DEFAULT >> b & 1]
 SWITCHES = [
     # name,              path,   values,                                  quick,              what it is
     ("NR_FLOW",          "fp8",  [6, 0, 3, 4, 5, 7, 8, 10, 12],           [6, 0, 4, 8],       "bands of rows per kernel in the frame's graph"),
@@ -113,16 +113,17 @@ SWITCHES = [
     ("NR_G16_ATT",       "fp16", ["2:3", "1:1", "1:2", "1:3", "2:2", "4:2"], ["2:3", "1:1", "1:2"], "global attention: warps a CTA, query tiles a warp"),
     ("NR_V2_ROWS",       "fp16", [0, 4, 8, 12],                           [0, 8, 12],         "window blocks of 256 (4) and 512 (8) channels in CTAs of row tiles"),
     # Cards that run INT8 only (table() leaves them out elsewhere). NR_INT8 is the exception of DECISIONS D58: other stages, another picture.
-    ("NR_INT8",          "fp16", INT8_VALUES,                             INT8_VALUES,        "the stages on INT8 (int8_host.cuh): all, none, all but one"),
+    ("NR_INT8",          "fp16", INT8_VALUES,                             INT8_VALUES,        "the stages on INT8 (int8_host.cuh): the default, none, one less"),
     ("NR_I8_SHAPE",      "fp16", ["0:1:0:1", "1:0:1:0", "2:2:2:2", "5:5:5:5"], ["0:1:0:1", "1:1:1:1"], "launch shapes of the global INT8 products"),
+    ("NR_I8_MID",        "fp16", ["0:0:0:1", "1:1:1:0", "2:2:2:2", "0:1:0:1", "0:0:1:1", "0:0:0:0", "0:0:0:2"], ["0:0:0:1", "1:1:1:0", "2:2:2:2"], "launch shapes of the INT8 window kernels, 64 to 512 channels"),
 ]
-INT8_ONLY = ("NR_INT8", "NR_I8_SHAPE")
+INT8_ONLY = ("NR_INT8", "NR_I8_SHAPE", "NR_I8_MID")
 V1 = {name: values for name, path, values, _, _ in SWITCHES if path == "fp8"}
 V2 = {name: values for name, path, values, _, _ in SWITCHES if path == "fp16"}
 QUICK = {name: quick for name, _, _, quick, _ in SWITCHES}
 # Switches that act on the same launches: raced together too, two and three at a time, from the values that alone are level or better.
 GROUPS_V1 = [("NR_FLOW", "NR_FLOW_DUO", "NR_FLOW_END", "NR_ONEPASS_BAND", "NR_LEVEL"), ("NR_DUO", "NR_EDGE", "NR_ONEPASS_BAND"), ("NR_GLOBAL_TEAMS", "NR_GLOBAL_JOBS"), ("NR_DWB", "NR_LEVEL")]
-GROUPS_V2 = [("NR_G16_CUT", "NR_G16_ORDER", "NR_G16_JOBS"), ("NR_V2_FLOW", "NR_V2_BAND", "NR_V2_PLACE"), ("NR_V2_ROWS", "NR_MID16", "NR_V2_FLOW"), ("NR_V2_TWO", "NR_V2_FLOW", "NR_V2_ROWS"), ("NR_V2_WIDE", "NR_V2_BAND", "NR_V2_PLACE"), ("NR_V2_EDGE", "NR_V2_PLACE")]
+GROUPS_V2 = [("NR_INT8", "NR_I8_MID", "NR_V2_FLOW"), ("NR_G16_CUT", "NR_G16_ORDER", "NR_G16_JOBS"), ("NR_V2_FLOW", "NR_V2_BAND", "NR_V2_PLACE"), ("NR_V2_ROWS", "NR_MID16", "NR_V2_FLOW"), ("NR_V2_TWO", "NR_V2_FLOW", "NR_V2_ROWS"), ("NR_V2_WIDE", "NR_V2_BAND", "NR_V2_PLACE"), ("NR_V2_EDGE", "NR_V2_PLACE")]
 # (switch, its partner that does nothing alone): the partner's values to try beside it.
 BESIDE = {("NR_G16_CUT", "NR_G16_TEAM"): ["2:2:2:2", "4:4:4:4"], ("NR_G16_CUT", "NR_G16_ROUNDS"): ["2:2:2:2", "4:4:4:4"], ("NR_V2_ROWS", "NR_V2_ROWS_CTAS"): [1, 2, 4]}
 PLAN_NAMES = {s[0] for s in SWITCHES} | {partner for _, partner in BESIDE} | {"NR_V2_SHAPE", "NR_FLOW_DOWN", "NR_FLOW_UP"}   # `allowed` of plan.cuh
@@ -314,6 +315,7 @@ def child(job_file):
             wrote, nr.read = whole[nr.read:], len(whole)
         except OSError:
             wrote = ""
+        said["int8"] = (re.findall(r"\] path: NR_INT8=(\d+)", wrote) or ["0"])[-1]
         for key in ("path", "switches", "graph"):
             m = re.findall(r"\] " + key + r": (.*)", wrote)
             if m:
@@ -351,13 +353,14 @@ def child(job_file):
             hashes.append(hashlib.sha256(readback.raw).hexdigest())
         return hashes
 
-    def stages(env, text=None):
-        """The stages on INT8 a setting asks for: settings that differ in it may differ in the picture (DECISIONS D58)."""
-        found = re.findall(r"^\s*NR_INT8\s*=\s*(\d+)", text, re.M) if text else [env["NR_INT8"]] if "NR_INT8" in env else []
-        return str(found[-1]) if found else "default"
-
     def sample():
-        return readback.raw[::1009]                              # of the last picture read: every channel, all over the frame
+        return readback.raw[::251]                               # of the last picture read: every channel, all over the frame
+
+    def distance(a, b):
+        """(mean difference in codes, the largest mean of a 64th of the rows): a band that is wrong shows in the second."""
+        d = [abs(x - y) for x, y in zip(a, b)]
+        step = len(d) // 64
+        return statistics.fmean(d), max(statistics.fmean(d[i * step:(i + 1) * step]) for i in range(64))
 
     def leg(eng):
         return statistics.median([run(eng, 2) for _ in range(job.get("block", 6))][2:])
@@ -376,7 +379,8 @@ def child(job_file):
     base = engine(job["incumbent"])
     out["incumbent_log"] = base[3]
     reference, near = pictures(base), sample()
-    out["stages"] = stages(job["incumbent"])
+    out["stages"] = base[3]["int8"]                              # the engine's own word: settings that differ in it differ in the picture (D58)
+    of_stages = {out["stages"]: reference}                       # stages on INT8 -> the pictures of an engine with them and nothing else set
     out["reference"] = hashlib.sha256("".join(reference).encode()).hexdigest()[:16]
     if len(set(reference)) < 2:
         raise RuntimeError("the default engine gives the same picture every frame: the check would mean nothing")
@@ -405,13 +409,19 @@ def child(job_file):
         row["state"] = "checking"
         save()
         got = pictures(eng)                                      # its first frames against the incumbent's first frames
-        other = stages(task["env"], task.get("text")) != out["stages"]
-        apart = statistics.fmean(abs(a - b) for a, b in zip(sample(), near)) if other else 0.0
-        if other:
+        mask = eng[3]["int8"]
+        if mask != out["stages"]:                                # other stages: close to the incumbent, and the bytes of these stages alone
+            apart, worst = distance(sample(), near)
             row["apart"] = round(apart, 3)                       # codes, mean, frame 6
-        if other and apart >= 2.0:
-            row["state"], row["why"] = "refused", f"other stages on INT8, and its picture is {apart:.1f} codes from the incumbent's"
-        elif not other and got != reference:
+            if mask not in of_stages:
+                plain = engine({"NR_INT8": mask})
+                of_stages[mask] = pictures(plain)
+                plain[0].nr_destroy(plain[1])
+        if mask != out["stages"] and (apart >= 2.0 or worst >= 6.0):
+            row["state"], row["why"] = "refused", f"other stages on INT8, and its picture is {apart:.1f} codes from the incumbent's, {worst:.1f} in the worst rows"
+        elif mask != out["stages"] and got != of_stages[mask]:
+            row["state"], row["why"] = "refused", "its picture is not that of the same stages on INT8 with nothing else set"
+        elif mask == out["stages"] and got != reference:
             row["state"], row["why"] = "refused", f"its picture differs from the default's ({sum(a != b for a, b in zip(got, reference))} of {len(got)} frames)"
         else:
             row["state"] = "timing"
@@ -814,7 +824,7 @@ class Search:
             tell(rows)
             return dict(start)                                   # whatever came out best is judged as a candidate would be
         settings = self.singles(table, start)
-        if self.fp16 and re.search(self.a.only, "NR_V2_SHAPE") and not self.default:
+        if self.fp16 and re.search(self.a.only, "NR_V2_SHAPE") and not self.default and "NR_INT8" not in table:   # INT8 launches take no weight place
             setting, result["shapes"] = self.launch_shapes()
             if result["shapes"].get("failed"):
                 self.notes.append(result["shapes"]["failed"])

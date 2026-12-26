@@ -13,12 +13,12 @@ did both and measured 90 ms.
 
 ## K2. MMA instructions per architecture
 
-FP16 accumulation is the primary path in every variant (decision D4).
+FP16 accumulation is the primary path in every variant (decision D4); the RTX 30's INT8 products are the exception (§K9).
 
 | Variant | Architecture | Cards | Instruction |
 |---|---|---|---|
 | V1 | SM ≥ 89 | RTX 40, RTX 50 | `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` |
-| V2 | SM 80–87 | RTX 30 | `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` |
+| V2 | SM 80–87 | RTX 30 | `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` where a stage runs INT8 (§K9), else `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` |
 | V2 | SM 75 | RTX 20 | `mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16` |
 
 The f32-accumulating form `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` was named earlier in the
@@ -37,7 +37,7 @@ confirm the driver accepts it. That is a five-minute check and it settles the ex
 | Accumulation | FP16 | FP16 |
 | Residual stream | as in the original engine (believed FP8); FP16 if FP8 is unstable (§O6) | FP16 |
 | Training needed | QAT, with the E4M3 MMA in mind (QUANTIZATION §Q2) | none |
-| Optional | — | INT8, if it improves throughput at acceptable accuracy |
+| INT8 operands | — | SM80–88, by stage (§K9) |
 
 ## K4. DWConv
 
@@ -101,3 +101,16 @@ shaders, chosen from what the driver lists. No AMD card has run it.
 - **V2, RDNA3**: FP16 matrices, 16x16x16. **RDNA2**: no matrix instructions, plain FP16 shaders; that both hold for the driver
   of a real card is still to be seen.
 - PTX does not exist on AMD: each kernel has its counterpart in `vulkan/shaders/`.
+
+## K9. INT8 products on the FP16 path (RTX 30)
+
+Files: NATIVE §N1. `NR_INT8`: the stages (NATIVE §N19); calibration and error: QUANTIZATION §Q6; why it is allowed: DECISIONS §D57.
+
+- **Only the operands of an MMA are s8 and only its sums s32.** State, gains, depthwise sums and activations stay FP16; so do Q, K, V and the attention.
+  A state keeps its FP16 form in memory between stages, so that each stage can run either way; beside it lies an s8 image, written by the
+  epilogue that updates it. Three states between our own 32-channel kernels are codes only (`onepass32_i8.cuh`).
+- **Scales are free in the MMA**: a step per input channel goes into the weights and into the epilogue that writes the operand, a scale per
+  output channel into the epilogue. Quantiser: two packed FMAs (nr-dropin's). For K <= 256 the sums start at the bits of 1.5 · 2^23 and are read as floats.
+- An s8 fragment has the shape of an E4M3 one: weight orders and the permutation of the next K axis are V1's.
+- **Integer sums do not depend on their order**: every launch shape and band gives the same bytes, which is what the tuner needs.
+- s32 accumulators take twice the registers; tiles take half the bytes and at 128 and 256 channels no longer lie in global memory.

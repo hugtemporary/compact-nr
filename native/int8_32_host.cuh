@@ -43,6 +43,25 @@
         check(upload(data, values.data(), values.size() * sizeof(Half)), "upload INT8 scales");
         return data;
     }
+    // The steps of the skip `first` -> `last`, for the skip gain in `gain`: what `first` writes with and what `last` reads with. No product reads
+    // the skip as it is. Its pooled field is encoder.0.0's operand, whose steps leave room for twice the peak; the skip's peaks are 1 to
+    // 2.1 times those (20 calibration frames).
+    void i8_skip(const std::vector<uint16_t>& gain, std::vector<Half>& write, std::vector<Half>& read) {
+        std::vector<float> step = i8_step("encoder.0.0.ffn.expand.weight", 32);
+        for (float& v : step) v *= 1.5f;
+        read = i8_read(step, gain);
+        write = i8_write(step);
+    }
+    // nr_set_params changed the full skip's gain: both sides follow, in the memory the captured graph reads.
+    void ends8_skip(const std::vector<Half>& gain) {
+        if (!first_.ends8.table || !last_.ends8.table) return;
+        std::vector<uint16_t> raw(gain.size());
+        std::memcpy(raw.data(), gain.data(), raw.size() * sizeof(uint16_t));
+        std::vector<Half> write, read;
+        i8_skip(raw, write, read);
+        check(cudaMemcpyAsync(const_cast<Half*>(first_.ends8.out_inverse), write.data(), write.size() * sizeof(Half), cudaMemcpyHostToDevice, stream()), "write INT8 skip steps");
+        check(cudaMemcpyAsync(const_cast<Half*>(last_.ends8.read), read.data(), read.size() * sizeof(Half), cudaMemcpyHostToDevice, stream()), "write INT8 skip steps");
+    }
     void pack_block32i(Layer& out, const std::string& prefix) {
         const bool full = prefix == "first" || prefix == "last";
         if (!(int8_ & (full ? 64 : 32)) || prefix == "encoder.0.1") return;
@@ -58,17 +77,13 @@
             write = i8_write(step);
         }
         if (prefix == "first" || prefix == "last") {
-            // No product reads the skip as it is. Its pooled field is encoder.0.0's operand, whose steps leave room for twice the peak;
-            // the skip's peaks are 1 to 2.1 times those (20 calibration frames).
-            std::vector<float> step = i8_step("encoder.0.0.ffn.expand.weight", 32);
-            for (float& v : step) v *= 1.5f;
-            const std::vector<Half> gain = i8_read(step, raw_halves("full_skip_gain"));
+            std::vector<Half> gain;
+            i8_skip(raw_halves("full_skip_gain"), write, gain);
             if (prefix == "first") {
-                write = i8_write(step);
-                step = i8_step("encoder.0.0.ffn.expand.weight", 32);
+                std::vector<float> step = i8_step("encoder.0.0.ffn.expand.weight", 32);
                 i8_read(step, raw_halves("encoder.0.0.ffn_gain"));
                 pool = i8_write(step);
-            } else read = gain;
+            } else { read = gain; write.clear(); }
         }
         const auto expand = i8_rows(read_raw(out.expand, 128 * 32), state, 128, 32, expand_scale);
         const auto contract = i8_rows(read_raw(out.contract, 32 * 128), hidden, 32, 128, contract_scale);

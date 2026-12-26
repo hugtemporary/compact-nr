@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..1624ad3 100644
+index 25f8092..605423e 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5520 @@
+@@ -1,591 +1,5541 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -903,6 +903,8 @@ index 25f8092..1624ad3 100644
 +#include "int8.cuh"
 +#include "global16.cuh"
 +#include "global_i8.cuh"
++#include "mid_i8.cuh"
++#include "onepass32_i8.cuh"
 +#include "gdiag.cuh"
 +#include "options.cuh"
 +
@@ -1109,6 +1111,7 @@ index 25f8092..1624ad3 100644
 +    QW fexpand{}, fgrouped{}, fmid{}, fcontract{}, fvalue{}, fproject{};
 +    int terms = 1;   // E4M3 terms per weight (fp8.cuh)
 +    Layer8 i8{};
++    Block32I ends8{};   // the 32-channel blocks in INT8 (onepass32_i8.cuh; table == nullptr: FP16)
 +    Block32 one{};   // 32-channel DWConv blocks on SM89+: weights for onepass32.cuh (table == nullptr: not used)
 +    int terms32 = 111;   // E4M3 terms there: expand, contract, value and project
 +    Block32H one16{};   // V2: the same block for onepass32_f16.cuh, FP16 (table == nullptr: not used)
@@ -1208,7 +1211,7 @@ index 25f8092..1624ad3 100644
 +                                          ptx32_k8_ ? "m16n8k8 (ptx_v2_k8)" : "m16n8k16 (ptx_v2)", ptx32_stage_ & 64 ? " the four half-resolution 32-channel blocks;" : "",
 +                                          ptx32_stage_ & 128 ? " `first` and `last` (its feature pixel in front, compose4 behind);" : "");
 +            resources_.ptx.log_summary();
-+            if (int8_) nrlog::line("path: NR_INT8=%d: these stages on s8 operands (m16n8k32, s32 sums; int8.cuh)", int8_);
++            if (int8_) nrlog::line("path: NR_INT8=%d: these stages on s8 operands (m16n8k32, s32 sums) wherever the other switches leave them the kernels of the default frame", int8_);
 +        }
 +        if (!has_dwconv_) nrlog::line("WARNING: these weights are not the DWConv model. The fast kernels exist for the DWConv model only (native/out/model_dwconv.fp16, exported from e2e_distill_0007000.pt): expect several times the frame time");
 +        nrlog::line("switches: %s%s", nrlog::switches().c_str(), plan_.summary().c_str());
@@ -1557,11 +1560,14 @@ index 25f8092..1624ad3 100644
 +        // the down linear of level l; bit 8 + l: the up linear of level l. A calibration file names its own mask.
 +        if (const char* one = std::getenv("NR_RS_ONE")) rs_one_ = std::atoi(one);
 +        int8_setup(weights);   // int8_host.cuh: NR_INT8
++        int8_mid_setup();
 +        load_narrow(weights);   // r5/narrow: NR_NARROW, or "<weights>.narrow" (narrow_file.cuh)
++        if (!fp8_ && !narrow_file_.empty()) int8_ &= ~(16 | 32 | 64);   // its ends and its down linear into 64 channels are FP16 and not the ones the steps are for
 +        prepare_layers();
 +        release_natural();
 +        if (!fp8_ && !narrow_file_.empty()) prepare_narrow16();   // r5/h32: before prepare_resample, the down linear of level 0 is replaced
 +        prepare_resample();
++        prepare_mid8();   // int8_mid_host.cuh
 +        if (fp8_) prepare_narrow();   // r5/narrow
 +        ptx_prepare_fold();   // r5/hmid
 +        release_calibrated();
@@ -1615,6 +1621,7 @@ index 25f8092..1624ad3 100644
 +#else
 +            sm_ >= 80 ? "V2, FP16 (m16n8k16)" : "V2, FP16 (m16n8k8)";
 +#endif
++        if (int8_) text += ", INT8 products (m16n8k32)";
 +        if (half_) text += ", network at half resolution";
 +        return text;
 +    }
@@ -1751,7 +1758,8 @@ index 25f8092..1624ad3 100644
 +    }
 +
 +    // The parameters in effect as the network takes them: the conditioning lanes and the history's cap (bind_params),
-+    // the merge gains (read from device memory by every merge kernel, so writing them there is enough), and the FP8
++    // the merge gains (read from device memory by every merge kernel, so writing them there is enough; `last` on INT8
++    // holds the full skip's in its steps: ends8_skip), and the FP8
 +    // lift's table, whose bias column holds the lanes. On the engine's stream, ahead of the frame.
 +    void apply_params() {
 +        if (!params_changed_) return;
@@ -1775,6 +1783,7 @@ index 25f8092..1624ad3 100644
 +            std::vector<Half> scaled(gain.values.size());
 +            for (size_t i = 0; i < scaled.size(); ++i) scaled[i] = __float2half(__half2float(gain.values[i]) * factor);
 +            check(cudaMemcpyAsync(gain.device, scaled.data(), scaled.size() * sizeof(Half), cudaMemcpyHostToDevice, stream()), "write merge gain");
++            if (gain.level == -1) ends8_skip(scaled);   // int8_32_host.cuh
 +        }
 +        narrow16_params();   // r5/h32
 +        if (lanes_changed) ptx32_lanes();   // m2/p32: the constant features folded into nr-dropin's lift
@@ -2176,7 +2185,7 @@ index 25f8092..1624ad3 100644
 +        const bool near_padding = geometry_.padded_width - 1 <= 2 * (geometry_.width - 1) && geometry_.padded_height - 1 <= 2 * (geometry_.height - 1);   // features_h16 (pipeline)
 +        return has_dwconv_ && bilinear_ && blocks && near_padding && !half_ && !stats_ && !narrow_on_ && !narrow16_on_ && narrow_file_.empty() && !ptx_stage_ && !ptx8_stage_ && !ptx32_stage_ &&
 +            onepass16_ && edge16_ == 3 && onepass_head_ && onepass_pool_ && onepass_lift_ && onepass_merge_ && onepass_order_ && !rs_old_ && !fused32_ && !int8_32_ &&
-+            mid16_ == 31 && !rows16_ && !pair16_stop_ && g16_ && g16_fold_ && g16_down_[levels - 1] && g16_up_[levels - 1] && !global_skip_ && calibration_out_.empty();
++            mid16_ == 31 && !pair16_stop_ && g16_ && g16_fold_ && g16_down_[levels - 1] && g16_up_[levels - 1] && !global_skip_ && calibration_out_.empty();
 +    }
 +    // What only the packing read: the matrices of the model (213 MB; the FP16 path runs its global blocks from the first slab, unless they are bytes).
 +    void release_raw() {
@@ -2341,6 +2350,8 @@ index 25f8092..1624ad3 100644
 +        out.attention_gain = weight(prefix + ".attn_gain", c);
 +        const bool unit16 = (mid16_ & 1) && !global && c >= 64;
 +        auto repack16 = [&](const Half* source, size_t count, int k) {
++            std::optional<EngineResources::Passing> passing;
++            if (i8_mid(c)) passing.emplace(resources_);   // int8_mid_host.cuh: read only where a switch asks for the FP16 kernels
 +            Half* data = resources_.allocate<Half>(count);
 +            repack_units16<<<blocks(static_cast<int>(count)), threads, 0, stream()>>>(source, data, static_cast<int>(count), k);
 +            check(cudaGetLastError(), "repack FP16 weights");
@@ -2396,7 +2407,7 @@ index 25f8092..1624ad3 100644
 +            transpose_taps<<<blocks(c * 9), threads, 0, stream()>>>(out.dwconv, taps, c);
 +            check(cudaGetLastError(), "transpose depthwise taps");
 +            out.taps = taps;
-+            if (onepass16_ && c == 32) pack_block16(out);
++            if (onepass16_ && c == 32) { pack_block16(out); pack_block32i(out, prefix); }
 +            if (unit16) out.uvalue = repack16(out.value, size_t(c) * c, c);
 +            const Half* s_value = calibrated(prefix + ".attn.value.weight", out.value);
 +            if (Passing passing(resources_); fp8_ && c >= fp8_min_) out.qvalue = quantize(s_value, size_t(c) * c, c, peak(prefix + ".attn.value.weight"), false, out.terms);
@@ -2796,6 +2807,8 @@ index 25f8092..1624ad3 100644
 +
 +#include "narrow_host.cuh"   // r5/narrow: the .narrow file, its weights packed, launch_narrow
 +#include "int8_host.cuh"
++#include "int8_mid_host.cuh"
++#include "int8_32_host.cuh"
 +
 +    // The memory of every path that a switch may choose. The two that run with none have lists of their own: allocate_shared, allocate_shared16.
 +    void allocate() {
@@ -3030,6 +3043,10 @@ index 25f8092..1624ad3 100644
 +            pair16_scratch_bytes_ = flow16_bands_ >= 2 ? pair16_scratch_bytes_ + level : std::max(pair16_scratch_bytes_, level);
 +        }
 +        field(pair16_scratch_, pair16_scratch_bytes_, ENDS);
++        for (int l = 1; l < levels; ++l) {   // NR_V2_ROWS, sizes as in allocate()
++            const int c = 32 << l, lw = geometry_.padded_width >> (l + 1), lh = geometry_.padded_height >> (l + 1);
++            if (c >= 256 && (rows16_ & (c / 64))) field(rows16_scratch_[l], static_cast<size_t>(blocks(lw + 4, 8)) * blocks(lh + 4, 8) * 36 * c * sizeof(uint4), ENDS);
++        }
 +        field(g16_state_, padded * 2048, GLOBAL);
 +        field(g16_hidden_, padded * 8192, GLOBAL);
 +        field(g16_attended_, padded * 2048, GLOBAL);
@@ -3504,6 +3521,7 @@ index 25f8092..1624ad3 100644
 +        }
 +        if (form == 2) merge.skip_gain = reinterpret_cast<const Half*>(narrow16_skip_);   // r5/h32
 +        if (lift && edge) compose = Compose32{frame_, geometry_, conditioning_, warped_, history_};
++        if (onepass32i(state, spare, w, h, layer, head, pooled, lift, merge, needed, order, compose)) return true;   // int8_32_host.cuh
 +        // NR_V2_WIDE (r5/h32), for a Turing SM, where the placements below hold two CTAs of four warps; the same bits. 1: the
 +        // half-resolution blocks in CTAs of eight warps (two of them there); 2: in three CTAs of four (placement 6; `first` with
 +        // placement 4), where shared memory allows it; 3: both, eight warps where three CTAs do not fit.
@@ -3902,6 +3920,7 @@ index 25f8092..1624ad3 100644
 +    template<int C> void launch_pair16(Wide<C>, int l, int w, int h, const Layer& win, const Layer& dw, int head, bool pooled) {
 +        if constexpr (C >= 64) {
 +            using Shape = Pair16Shape<C>;
++            if (launch_pair_i8<C>(l, w, h, win, head, pooled)) return;   // int8_mid_host.cuh
 +            const int ys[] = {0, 4, 0, 4}, xs[] = {0, 4, 4, 0};
 +            const int top = ys[win.phase], left = xs[win.phase];
 +            if (head == 1 && (top || left)) throw std::runtime_error("a pooled window block must be unshifted");
@@ -3945,6 +3964,7 @@ index 25f8092..1624ad3 100644
 +    // `up`: the up linear of level l - 1 runs on the block's output in the same kernel, into up_scratch_.
 +    template<int C> void launch_dw16(Wide<C>, int l, int w, int h, const Layer& layer, bool up) {
 +        if constexpr (C >= 64) {
++            if (launch_dw_i8<C>(l, w, h, layer, up)) return;
 +            using Shape = Dw16Shape<C>;
 +            auto run = [&](auto kernel) {
 +                kernel<<<blocks(w * h, 16 * Shape::rows * Shape::units), 32 * Shape::groups * Shape::units, 0, stream()>>>(
@@ -5807,11 +5827,12 @@ index 25f8092..1624ad3 100644
 +        try {
 +            const std::vector<flow::Signature> signatures{
 +                {"features_h16", flow::sizes_of(features_h16)}, {"compose4", flow::sizes_of(compose4)},
-+                {"onepass32_h", flow::sizes_of(onepass32_h<4, 0, 0, 0, 0>)},
++                {"onepass32_h", flow::sizes_of(onepass32_h<4, 0, 0, 0, 0>)}, {"onepass32_i", flow::sizes_of(onepass32_i<4, 0, 0, 0, 1>)},
 +                {"narrow16_h", flow::sizes_of(narrow16_h<4, 6, 0>)}, {"enc16_h", flow::sizes_of(enc16_h<4>)}, {"warp_h", flow::sizes_of(warp_h)},   // r5/h32
 +                {"window_pair16", flow::sizes_of(window_pair16<64, Pair16Shape<64>::warps, Pair16Shape<64>::rows, Pair16Shape<64>::qrows, Pair16Shape<64>::frows, Pair16Shape<64>::heads, 3, Pair16Shape<64>::loc, true, Pair16Shape<64>::windows>)},
 +                {"window_duo16a", flow::sizes_of(window_duo16a<128, 8, 2, 1, 1, 1, 3, 2, true, 2>)}, {"window_duo16b", flow::sizes_of(window_duo16b<256, 8, 4, 2, 2, 2, 3, 2, true, 2>)},   // r5/hmid
 +                {"dw16", flow::sizes_of(dw16<64, Dw16Shape<64>::rows, Dw16Shape<64>::units, false>)},
++                {"window_pair_i8", flow::sizes_of(window_pair_i8<64, 8, 1, 1, 1, 2, 3, 0, 1>)}, {"dw_i8", flow::sizes_of(dw_i8<64, 1, 1, false>)},   // mid_i8.cuh
 +                {"window_front16", flow::sizes_of(window_front16<256, Rows16Shape<256>::warps, 3>)},
 +                {"window_back16", flow::sizes_of(window_back16<256, Rows16Shape<256>::warps>)}};
 +            std::vector<flow::Kernel> chain = flow::read_chain(reinterpret_cast<CUgraph>(resources_.graph), signatures);

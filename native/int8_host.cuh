@@ -1,12 +1,16 @@
 // The INT8 path's host side (int8.cuh; included in the body of Engine). NR_INT8, a mask of the stages whose products run on s8 operands
 // where the FP16 path runs m16n8k16 (sm_80 and newer): 1 the global blocks, 2, 4, 8, 16 the levels of 512, 256, 128 and 64 channels, 32 the
-// half-resolution blocks but encoder.0.1, 64 `first` and `last` (onepass32_i8.cuh). It needs the scales of <weights>.i8cal (NR_I8CAL=<file> another one): without
-// them, or on the FP8 path or an sm_75 image, every stage stays FP16 and the log says so. A stage outside the mask runs the FP16 kernels.
-    static constexpr int i8_stages = 127;   // the stages that have kernels
+// half-resolution blocks but encoder.0.1, 64 `first` and `last` (onepass32_i8.cuh). The default on an RTX 30 (sm_80 to sm_88) is
+// i8_default, elsewhere 0. It needs the scales of <weights>.i8cal (NR_I8CAL=<file> another one): without
+// them, or on an sm_75 image, every stage stays FP16 and the log says so; the FP8 path never looks at it. A stage outside the mask runs the FP16 kernels.
+    static constexpr int i8_stages = 127;    // the stages that have kernels
+    static constexpr int i8_default = 111;   // without 64 channels: 0.03 ms on machine A, most of the error, and FAIL at the gate (QUANTIZATION Q6)
 
     void int8_setup(const wchar_t* weights) {
-        int asked = 0;
-        if (const char* v = plan_.env("NR_INT8")) asked = std::atoi(v);
+        const char* named_mask = plan_.env("NR_INT8");
+        int asked = named_mask ? std::atoi(named_mask) : sm_ >= 80 && sm_ < 89 ? i8_default : 0;
+        if (!std::getenv("NR_INT8")) asked &= i8_default;   // a plan chooses among the stages that passed the gate (DECISIONS D58)
+        if (choice_.no_int8) asked = 0;   // the chain's rung behind an INT8 engine that failed
         if (!asked || fp8_) return;
         std::string why;
 #ifdef NR_SM75_ONLY
@@ -21,6 +25,14 @@
             if (!named && nrembed::model_inside(weights)) file.resource(L"NR_I8CAL");
             else file.file(named ? std::filesystem::path(named) : std::filesystem::path(weights).concat(L".i8cal"));
             if (!file || !i8_scales_.read(file)) why = "no scales (.i8cal) for these weights";
+            // A file of another network costs the speed, not the picture. (A wrong channel count that divides still stops creation: the chain's next rung.)
+            else for (const auto& entry : weights_) {
+                const std::string& name = entry.first;
+                if (name.size() < 7 || name.find(".weight") == std::string::npos || name.find("dwconv") != std::string::npos ||
+                    (name.find(".ffn.") == std::string::npos && name.find(".attn.") == std::string::npos && name.rfind("down.", 0) && name.rfind("up.", 0))) continue;
+                auto at = i8_scales_.step.find(name);
+                if (at == i8_scales_.step.end() || entry.second.count % at->second.size()) { why = "the .i8cal file is not for these weights: " + name; break; }
+            }
         }
         if (!why.empty()) { nrlog::line("WARNING: NR_INT8=%d not used, every stage in FP16: %s", asked, why.c_str()); return; }
         int8_ = asked & i8_stages;
