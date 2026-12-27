@@ -142,17 +142,19 @@ A counter on the CPU picks one. With only "full" and "cached", slow and fast fra
 
 - The errors add, roughly: on top of FP8 the cache is a fifth to a quarter more, on top of INT8 it is most of the error, which stays a third of FP8's.
 - Card memory: 12 to 20 MB more. Switched off, the bytes are the released DLL's on the three paths at three sizes; switched on, the first two frames are the full network's.
+- It is in the pre-release `v0.2.0-test3`, as the switch "Faster" of the loader's panel (§D62).
 - Not run: the pictures with the 16-channel ends as well, the race checkers on the two extra graphs, the RTX 20 and the RTX 40 images, half resolution, a game.
 
 **The jump** is measured on the card. The CPU reads the answer at the next frame without waiting, and then asks for two full frames. On three hard cuts without a reset flag, the change the cache makes to the
 FP8 picture is 33 to 70 on the frame of the cut, 4 to 8 on the next and 2 to 3 after that; without the detector PyTorch had 42, 27 and 32 on the first three. The conditional node would spare the first one too, for its 0.15 ms.
 
-Then, if it holds: the 512-channel level in the same rotation.
+Next, if it is accepted: the 512-channel level in the same rotation.
 
 ## Not known yet
 
 - How often games cut without telling, and how often the detector fires in play for nothing.
-- How it looks in motion. No eye has judged it; the numbers say it should be below what FP8 already does, except for the soft patches.
+- How it looks in motion. Videos of the engine's FP8 path with and without the cache were made on walk, night, explosion and neon. On stills of the square that changes most in each: on walk a shoulder and an arm paler
+  for one frame while the camera turns; on the explosion at most a slight change of tone in the water; nothing seen on the other two. The user's verdict, on the videos and in the game, is awaited.
 - Other games, 60 fps, sizes other than 1080p. The clips are compressed video with estimated vectors, not a game's own.
 
 ## Reproduce

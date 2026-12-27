@@ -42,6 +42,8 @@ It runs in the released LarpMoreBetter 0.9.0 (pre-release `v0.2.0-test3`) and ra
 
 ## Waiting for the user
 
+- **The faster mode on by default or not** (§D62, `NR_REUSE`, the panel's "Faster"): to be judged in the game (package `v0.2.0-test3`, installed in the user's 0.9.0 copy) and on `native/out/examples_cache/`
+  (`all_side_by_side.mp4`: left without, right with). Found on stills: a patch of paler skin for one frame while the camera turns, walk clip, 1.2 s.
 - **Two decisions of round 5** (NATIVE §N21): the 16-channel ends (§O20) and small padding (§O29). New for the first (lab round, `reports/lab/2-results.md`): joined
   with INT8 it gives 7.15 ms against 8.3 on machine A, closer to FP16 than the FP8 path is, and it no longer costs card memory. Sheets: `native/out/examples_lab/`.
 - Sending `native/out/kit_rtx20.zip` to the tester with the RTX 2080 Ti, when he is available (§O22).
@@ -63,8 +65,9 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 
 ## Not started
 
-- **Half of the global blocks each frame** (`reports/lab/cache.md`, first; `reuse.md`): blocks 0 to 3 on even frames, 4 to 7 on odd ones, the rest from the frame before. Its error in PyTorch is below the FP8 path's on both sequences. Thirds in turn (at most 0.97 ms) are too, by less; caching only the blocks that change least is worse than either. It holds on eight gameplay clips, driving included; a jump of the stage's input finds the cuts. Built as
-  `NR_REUSE=1`, off: -0.66 to -0.70 ms on FP8, -0.83 on INT8 (machine A). With that jump, and a switch in the loader (§D62). Left: a look at it in the game, the race checkers on its graphs; then the 512-channel level.
+- **Caching more** (`reports/lab/cache.md`), once the faster mode is accepted: the 512-channel level (0.41 ms on FP8) in the same rotation; thirds of the global blocks in turn instead of halves (at most 0.97 ms
+  instead of 0.73, twice the error). Caching only the blocks that change least is worse than both.
+- **The faster mode, checks not made**: the race checkers on its two extra graphs, half resolution, the pictures with the 16-channel ends as well.
 - A `.narrow` file in the released DLL: it is read from a file only, not from the resources of `embed.cuh`.
 - `m16n8k16` at 720p (§N21): a register limit by size, or `NR_V2_ROWS=12`.
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).

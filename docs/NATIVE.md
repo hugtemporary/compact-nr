@@ -61,6 +61,7 @@ SHA-256 in the script) and applies `native/patches/engine.patch`, which carries 
 | `onepass32_f16.cuh`, `mid16.cuh`, `global16.cuh` | ours | V2: `onepass32_h`, `features_h`, `features_h16`; `window_pair16`, `dw16`; `global_dense_h`, `global_attention_h` |
 | `int8.cuh`, `global_i8.cuh`, `mid_i8.cuh`, `onepass32_i8.cuh`, `int8*_host.cuh` | ours | The RTX 30's INT8 products (KERNELS §K9) |
 | `flow.cuh` | ours | The frame's graph in bands of rows (§N15, §N13) |
+| `reuse.cuh`, `reuse_host.cuh` | ours | Half of the global blocks a frame (`NR_REUSE`) |
 | `ptx.cuh`, `ptx32.cuh`, `ptx8.cuh` | ours | nr-dropin's kernels loaded as PTX text and launched in the graph (§N17, §N18) |
 | `plan.cuh`, `builtin_plan.cuh` | ours | The plan file; built-in lines (§N17) |
 | `options.cuh`, `fallback.cuh`, `halfres.cuh`, `selftest.cuh` | ours | Forced failures (`NR_FAIL_AT`), the fallback chain, half resolution, `nr_self_test` (§N17) |
@@ -71,11 +72,11 @@ SHA-256 in the script) and applies `native/patches/engine.patch`, which carries 
 | `out/` | untracked | Built DLLs, the weights with their `.qcal` and `.gcal`, cuBLAS runtime DLLs, captured sequences (`seq/`), the gate's cache and sets, example frames (`examples_*/`), the tester's kit |
 
 **Exports.** Core (`nr.h`): `nr_create`, `nr_stream`, `nr_enqueue`, `nr_destroy`, `nr_error`, `nr_path` (the path
-that runs, as text), `nr_plan_build`, `nr_self_test`, `nr_set_params`; and `nr_debug_graph` for the tools. Adapter
+that runs, as text), `nr_plan_build`, `nr_self_test`, `nr_set_params`, `nr_set_reuse`; and `nr_debug_graph` for the tools. Adapter
 (`vodka_bridge.h`): `nr_d3d12_abi`, `_error`, `_create`, `_destroy`, `_input_fence`, `_output_fence`, `_record_input`,
 `_enqueue`, `_record_output`, and since round 3, with the ABI number unchanged, `_features`, `_record_input_copies`,
 `_record_output_copy`, `_set_intensity`, `_buffer`, `_engine_time`, then `_set_params` and `_path` (INTEGRATION §I15,
-§I19). 27 in all.
+§I19). 28 in all.
 
 ## N2. Which models it runs
 
@@ -106,8 +107,7 @@ named FP16 tensors):
 
 ## N3. Where the time goes, by construction
 
-This was a reading of the engine as received: most dense layers on cuBLAS, unfused elementwise passes between the
-GEMMs, a fused 32-channel kernel its author had never compiled. Its reported starting point was **76.2 ms at 1080p on
+This was a reading of the engine as received: most dense layers on cuBLAS, unfused passes between them. Its reported starting point was **76.2 ms at 1080p on
 the author's RTX 2080 Ti** (attention model). Replaced by §N9 and §N13: with the defaults neither path launches
 anything on cuBLAS. Where the time goes today: `NR_NODES=1` and `tools/bench/nodes.py` (§N5); the per-stage tables
 of each round are in its reports (§N6). The target is KERNELS §K7.
@@ -807,7 +807,7 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_SELFTUNE=1` | off | NGX layer: the search of a plan while frames run; `NR_SELFTUNE_STORE=<folder>`; `_DEFAULT`, `_MARGIN_MB`, `_PAIRS`, `_PLANS`, `_WAIT`: `ngx/src/selftune.cpp` | §N17 |
 | `NR_PADDING=small` | off | Working size rounded up to 64 both ways; changes the picture a little | §N16 |
 | `NR_RESOLUTION=half` | off | The network at half resolution; hidden option | §N17 |
-| `NR_REUSE=1` | off; `nr_set_reuse` live | Half of the global blocks a frame, the rest from the last one: another picture | `reuse_host.cuh` |
+| `NR_REUSE=1` | off; `nr_set_reuse` live | Half of the global blocks a frame: another picture | `lab/cache.md` |
 | `NR_FALLBACK=1`, `2` | off; 1 in the one-file DLL (DECISIONS §D43) | The fallback chain; 2: each path also at half resolution | §N17 |
 | `NR_FAIL_AT=<step>[:<n>]` | off | Forced failures in the chain's engines | §N17 |
 | `NR_BLAS_EAGER=1` | off | cuBLAS created at creation instead of on first use | §N16 |

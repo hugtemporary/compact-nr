@@ -17,6 +17,7 @@ Developed and measured on one machine, a laptop with an RTX 5060 (8 GB); testers
 | Fast path, FP8 (RTX 40 and 50) | **6.06 to 6.08 ms** a frame; 6.0 to 6.1 ms inside a game; since round 5 about 0.1 ms less with the RTX 50 kernels, 0.06 with the RTX 40 ones, both measured on this RTX 5060 | the development machine |
 | RTX 30 path before INT8 | **15.5 ms** (15.0 ms with a smaller border) | a tester's RTX 3060 12 GB, an earlier release, not tuned |
 | RTX 30 path, its kernels: INT8 products where they are faster, else FP16 | **8.4 to 8.6 ms**, 11.3 all in FP16 in the same runs | the development machine; INT8 has run on no RTX 30 |
+| The same two with the "Faster" mode, off by default: half of the deepest blocks reused from the last frame | **about 0.7 and 0.8 ms less** | the development machine; not yet judged in a game |
 | FP16 path with the kernels for RTX 20 | 15.85 ms | the development machine |
 | FP16 path, RTX 20, an engine of a few days earlier | 10.24 ms | a tester's RTX 2080 Ti |
 | NVIDIA's full network in an open reference engine, for comparison | 20.3 ms | the development machine |
@@ -25,7 +26,7 @@ Developed and measured on one machine, a laptop with an RTX 5060 (8 GB); testers
   the releases runs one set of weights rounded for FP8 on every card; an automatic gate checks it against the exact
   model on sequences captured in a game, and it passes on the FP8 path.
 - **In a game**: a small loader brings the DLL into the released LarpMoreBetter 0.9.0 with no change to it, with a panel of
-  its own (F2: intensity, style, local tone, structure, skin structure) and a log a tester can send. It has also run in a host that loads it itself.
+  its own (F2: the faster mode, intensity, style, local tone, structure, skin structure) and a log a tester can send. It has also run in a host that loads it itself.
 - **Not there yet**: the RTX 20 and 30 path is above the target, no RTX 40 has run it, no RTX 20 or 30 has run it in a game, and
   nothing runs on AMD.
 
