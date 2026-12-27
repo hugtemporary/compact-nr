@@ -401,6 +401,7 @@ two paddings, no per-kernel time yet. An RTX 3060 (machine U) ran it on 2026-12-
 | 2026-12-27 | the small memory layout with a narrow file (engine of 8dab7a7) | DWConv, merged, narrow ends | A, native (FP8; INT8) | 1920×1080 | 292 MB (1124 before); 418 to 424 (927 before) | same bytes; no time within ±0.03 ms | [note](2026-12-27.md) |
 | 2026-12-27 | half of the global blocks each frame, the rest from the frame before: quality only | DWConv, exact | A, PyTorch FP16 | 1920×1080 | no time; the whole stage costs 1.44 to 1.46 ms on FP8 | MSE 4.2e-5 and 1.5e-5 on the two sequences (FP8 path 1.5e-4 and 7.6e-5) | [note](2026-12-27.md) |
 | 2026-12-27 | global blocks cached between frames, half of them in turn: quality only, eight gameplay clips | DWConv, exact | A, PyTorch FP16 | 1920×1080 | no time; the 8 blocks are 1.37 ms by kernels on FP8 | mean MSE 0.5e-5 to 6.1e-5, the released FP8 DLL 10.8e-5 to 33.2e-5 on the same frames | [note](2026-12-27.md) |
+| 2026-12-27 | **half of the global blocks a frame** (`NR_REUSE=1`: another picture), `ab.py` | DWConv, merged | A, native (FP8; `NR_INT8=111`), development build | 1920×1080 | **5.543 ms** (6.212 without); 7.432 (8.407), at 60/s | paired −0.661, −0.697; −0.834. Error on two clips a fifth to a quarter above FP8's own; off: the same bytes | [note](2026-12-27.md) |
 
 ## How to reproduce
 

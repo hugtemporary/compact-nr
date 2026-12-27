@@ -63,9 +63,8 @@ command list), both for a host that makes the NGX calls itself; the loader has n
 
 ## Not started
 
-- **Half of the global blocks each frame** (`reports/lab/cache.md`, first; `reuse.md`): blocks 0 to 3 on even frames, 4 to 7 on odd ones, the rest from the frame before. At most 0.73 ms of
-  6.2 on FP8. Its error in PyTorch is below the FP8 path's on both sequences. Thirds in turn (at most 0.97 ms) are too, by less; caching only the blocks that change least is worse than either. It holds on eight gameplay clips, driving included; a jump of the stage's input finds the cuts. To build: three captured
-  graphs (full, even, odd) chosen by a counter, off by default; then the 512-channel level.
+- **Half of the global blocks each frame** (`reports/lab/cache.md`, first; `reuse.md`): blocks 0 to 3 on even frames, 4 to 7 on odd ones, the rest from the frame before. Its error in PyTorch is below the FP8 path's on both sequences. Thirds in turn (at most 0.97 ms) are too, by less; caching only the blocks that change least is worse than either. It holds on eight gameplay clips, driving included; a jump of the stage's input finds the cuts. Built as
+  `NR_REUSE=1`, off: -0.66 to -0.70 ms on FP8, -0.83 on INT8 (machine A). Left: that jump in the engine, a look at it in the game, the race checkers on its graphs; then the 512-channel level.
 - A `.narrow` file in the released DLL: it is read from a file only, not from the resources of `embed.cuh`.
 - `m16n8k16` at 720p (§N21): a register limit by size, or `NR_V2_ROWS=12`.
 - Why the FP8 path's bytes differ between the merged weights and model + `.qcal` (§D49).

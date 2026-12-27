@@ -485,8 +485,8 @@ and no permutation of the K axis anywhere: a state has one form, and an epilogue
   picture (6 of 6 frames differ; both are valid roundings within a code of PyTorch).
 - `NR_V2_EDGE` is 0 at half resolution and without the one-pass kernels. With `NR_ONEPASS_POOL=0` the level-0 state
   stays in natural order and the 64-channel window kernel pools it itself.
-- `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE`, `NR_STATS` act on the old kernels only: set `NR_V2=0` with them, and with `NR_DW_GENERIC`,
-  `NR_FUSED32` or `NR_INT8_32`, which leave the global kernels on. `NR_GENERIC` turns the new kernels off by itself.
+- `NR_REG_MAX`, `NR_Q_STATE`, `NR_Q_VALUE`, `NR_STATS` need `NR_V2=0`; so do `NR_DW_GENERIC`,
+  `NR_FUSED32`, `NR_INT8_32`. `NR_GENERIC` turns the new kernels off by itself.
 - **Card memory at 1080p: FP8 346 MB, FP16 498; with a `.narrow` file 292 and 424**, the CUDA context 91 more (`lean_path`, `lean_path16`); with a switch that asks for other
   kernels 1162 and 1006 (logged). Buffers that never live at the same time share memory: a kernel that uses another one has to be entered in
   `allocate_shared` or `allocate_shared16`, then `verify8`, `verify16`. (Note 2026-12-27.)
@@ -807,6 +807,7 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_SELFTUNE=1` | off | NGX layer: the search of a plan while frames run; `NR_SELFTUNE_STORE=<folder>`; `_DEFAULT`, `_MARGIN_MB`, `_PAIRS`, `_PLANS`, `_WAIT`: `ngx/src/selftune.cpp` | §N17 |
 | `NR_PADDING=small` | off | Working size rounded up to 64 both ways; changes the picture a little | §N16 |
 | `NR_RESOLUTION=half` | off | The network at half resolution; hidden option | §N17 |
+| `NR_REUSE=1` | off | Half of the global blocks a frame, the rest from the last one: another picture | `reuse_host.cuh` |
 | `NR_FALLBACK=1`, `2` | off; 1 in the one-file DLL (DECISIONS §D43) | The fallback chain; 2: each path also at half resolution | §N17 |
 | `NR_FAIL_AT=<step>[:<n>]` | off | Forced failures in the chain's engines | §N17 |
 | `NR_BLAS_EAGER=1` | off | cuBLAS created at creation instead of on first use | §N16 |

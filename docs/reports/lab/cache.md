@@ -1,8 +1,8 @@
 # Caching the deep blocks between frames: a test on real gameplay (2026-12-27)
 
 The model author's proposal: run the network over continuous gameplay, watch every MLP and every attention block, find which change least and how fast they diverge, then cache those and refresh them
-every N frames. This report is the answer. It follows `reuse.md`, which studied the 8 global blocks on two short captures. **Everything about the picture is PyTorch in FP16. No engine runs a cache yet, so
-no frame time here is a measured gain.**
+every N frames. This report is the answer. It follows `reuse.md`, which studied the 8 global blocks on two short captures. **Sections 1 to 4 are
+PyTorch in FP16; section 6 is the engine, where a first form was built the same day.**
 
 ## Short answer
 
@@ -11,7 +11,7 @@ no frame time here is a measured gain.**
 3. **Best fixed schedule: each global block every second frame, half of the blocks in turn.** It saves half of the stage on every frame. On all eight clips its mean error is 4 to 22 times lower than that of the FP8 path
    we ship. Every third frame still beats FP8 on all eight.
 4. **Driving is not the hard case.** Fast camera turns on foot and sudden changes are. A jump detector that forces a full pass fixes the sudden changes.
-5. **What it can bring**: at most 0.73 ms of 6.2 with halves, 0.97 ms with thirds. The whole global stage costs 1.45 ms (measured), so no cache of it can bring more.
+5. **What it brings, measured in the engine**: 6.21 to 5.54 ms on the FP8 path, 8.41 to 7.43 on the RTX 30's path (on this RTX 5060). Off by default; a hard cut without a reset flag is not caught yet.
 
 ## The test
 
@@ -117,23 +117,41 @@ A stand-in frame of 60 kernels, 40 of them skippable, RTX 5060 Laptop, three run
 
 So measuring the drift costs next to nothing, skipping costs nothing we can see, and a conditional branch that is taken costs about 0.15 ms here. A fixed schedule needs no decision at all: a counter on the CPU is enough.
 
-## Proposed for the engine
+## 6. In the engine (`NR_REUSE=1`, off by default)
 
-As the author describes it, with one change. The engine records its frame as a CUDA graph and replays it; it would record **three** instead of two, over the same weights and one fixed cache of about 3 MB on the card:
+As the author describes it, with one change. The engine records its frame as a CUDA graph and replays it; it now records **three** instead of two, over the same weights and one fixed cache of about 3 MB on the card:
 
 - **full**: first frames, after a reset or a jump. Fills the cache.
 - **even**: computes blocks 0 to 3, reads 4 to 7 from the cache.
 - **odd**: computes blocks 4 to 7, reads 0 to 3.
 
-A counter on the CPU picks one. With only "full" and "cached", slow and fast frames would alternate; here every frame saves the same. The jump is measured on the card. The simplest use of it is to
+A counter on the CPU picks one. With only "full" and "cached", slow and fast frames would alternate; here every frame saves the same. The first two frames after a reset or a change of parameters are full.
+
+| RTX 5060 Laptop, 1080p, 60 frames a second | Without | With | Paired difference |
+|---|---|---|---|
+| FP8 | 6.212 ms | 5.543 | -0.661, -0.697 (two runs, order turned) |
+| INT8, the RTX 30's path | 8.407 | 7.432 | -0.834 (one run) |
+| FP8, with the 16-channel ends as well | 6.285 | 4.837 | -1.439 (one run) |
+| INT8, with the 16-channel ends as well | 8.462 | 6.367 | -1.974 (one run) |
+
+| Error against the engine's FP16 path, x 1e-5, mean / worst frame | walk | explosion |
+|---|---|---|
+| FP16 with the cache (PyTorch had said 6.1 and 5.7) | 5.9 / 32 | 5.6 / 65 |
+| INT8 without, with | 2.0 / 3, 7.4 / 32 | 2.1 / 3, 7.3 / 77 |
+| FP8 without, with | 23.9 / 65, 28.3 / 90 | 20.9 / 201, 26.5 / 209 |
+
+- The errors add, roughly: on top of FP8 the cache is a fifth to a quarter more, on top of INT8 it is most of the error, which stays a third of FP8's.
+- Card memory: 12 to 20 MB more. Switched off, the bytes are the released DLL's on the three paths at three sizes; switched on, the first two frames are the full network's.
+- Not run: the pictures with the 16-channel ends as well, the race checkers on the two extra graphs, the RTX 20 and the RTX 40 images, half resolution, a game.
+
+**Left to build: the jump.** It is measured on the card. The simplest use of it is to
 read the answer without waiting and act on the next frame, which leaves one bad frame at a cut; the conditional node would leave none, for its 0.15 ms.
 
 Then, if it holds: the 512-channel level in the same rotation.
 
 ## Not known yet
 
-- The time it really saves in the engine, and what storing and adding the cache costs.
-- Whether its error adds to FP8's or INT8's: here it sits on top of FP16.
+- How often games cut without telling: until the jump is built, such a cut costs two or three bad frames.
 - How it looks in motion. No eye has judged it; the numbers say it should be below what FP8 already does, except for the soft patches.
 - Other games, 60 fps, sizes other than 1080p. The clips are compressed video with estimated vectors, not a game's own.
 

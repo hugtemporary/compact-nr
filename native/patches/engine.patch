@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..88c83d6 100644
+index 25f8092..1e45699 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5550 @@
+@@ -1,591 +1,5559 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -905,6 +905,7 @@ index 25f8092..88c83d6 100644
 +#include "global_i8.cuh"
 +#include "mid_i8.cuh"
 +#include "onepass32_i8.cuh"
++#include "reuse.cuh"
 +#include "gdiag.cuh"
 +#include "options.cuh"
 +
@@ -965,6 +966,8 @@ index 25f8092..88c83d6 100644
 +        nrpace::rest();   // r5/selftune, here and at the frees
 +        if (replay) cudaGraphExecDestroy(replay);
 +        if (graph) cudaGraphDestroy(graph);
++        for (cudaGraphExec_t x : more_replays) cudaGraphExecDestroy(x);   // NR_REUSE
++        for (cudaGraph_t x : more_graphs) cudaGraphDestroy(x);
 +#ifndef NR_NO_CUBLAS
 +        if (blas) cublasDestroy(blas);
 +#endif
@@ -1086,6 +1089,8 @@ index 25f8092..88c83d6 100644
 +    cudaStream_t stream = nullptr;
 +    cudaGraph_t graph = nullptr;
 +    cudaGraphExec_t replay = nullptr;
++    std::vector<cudaGraph_t> more_graphs;           // NR_REUSE: the even and the odd frame
++    std::vector<cudaGraphExec_t> more_replays;
 +    cublasHandle_t blas = nullptr;
 +    ptx::Modules ptx;   // nr-dropin's PTX kernels, loaded at creation for the stages NR_PTX names (ptx.cuh)
 +    std::vector<void*> memory;
@@ -1719,7 +1724,7 @@ index 25f8092..88c83d6 100644
 +        check(cudaGetLastError(), "bind frame");
 +        live_ = true;
 +        if (stats_) { pipeline(); write_calibration(); }   // NR_STATS=1: uncaptured, with activation statistics per stage on stderr
-+        else check(cudaGraphLaunch(resources_.replay, stream()), "launch network");
++        else check(cudaGraphLaunch(reuse_pick(data.use_history), stream()), "launch network");
 +        clock_.end(stream());
 +        history_valid_ = true;
 +        failures_in_a_row_ = 0;
@@ -1747,6 +1752,7 @@ index 25f8092..88c83d6 100644
 +        if (!std::memcmp(&next, &params_, sizeof(next))) return;
 +        params_ = next;
 +        params_changed_ = true;
++        reuse_full_ = 2;   // NR_REUSE
 +    }
 +
 +private:
@@ -5610,7 +5616,7 @@ index 25f8092..88c83d6 100644
 +        if (g16_ && !g16_down_[levels - 1]) global16_gather<<<blocks(global_tiles * 64 * 8), threads, 0, stream()>>>(states_[levels], g16_state_, w * h, 1024, global_tiles);
 +        if (ptx8_stage_ & 1) ptx8_global(w * h);   // m2/p8: NR_PTX8 bit 1, the eight blocks on nr-dropin's FP8 kernels
 +        else   // m2/p8
-+        if (!global_skip_) for (const auto& block : global_) transform(states_[levels], w, h, block);
++        if (!global_skip_) global_blocks(w, h);   // reuse_host.cuh
 +        if (ptx_natural_ && !ptx_level(levels - 1)) {   // NR_PTX: the last block ran nr-dropin's kernels; this engine's up linear reads its own layout
 +            ptx_to_fm16(ptx_x_, w * h);
 +            ptx_natural_ = false;
@@ -5867,6 +5873,7 @@ index 25f8092..88c83d6 100644
 +    }
 +
 +    void warm() {
++        reuse_setup(static_cast<int>(static_cast<size_t>(geometry_.padded_width) * geometry_.padded_height / 4096));
 +        const int pitch = picture_.width * 4;
 +        FrameData warm{nullptr, nullptr, nullptr, pitch, pitch, 0, 0, 0, 0.f, 0.f, 0, false, conditioning_.inverse_divisor};
 +        bind_params(warm);
@@ -5939,6 +5946,7 @@ index 25f8092..88c83d6 100644
 +            if (nodes && std::strcmp(nodes, "3") == 0) dump_overlap(resources_.graph, stream());
 +            variants::run(reinterpret_cast<CUgraph>(resources_.graph), stream());   // r5/tune-var: nothing without NR_VARIANTS
 +            if (!flow_replay()) check(cudaGraphInstantiate(&resources_.replay, resources_.graph, nullptr, nullptr, 0), "instantiate CUDA graph");
++            reuse_capture();
 +            nrpace::step();   // r5/selftune
 +            check(cudaGraphLaunch(resources_.replay, stream()), "warm CUDA graph");
 +            check(cudaStreamSynchronize(stream()), "complete CUDA graph warm-up");
@@ -5949,6 +5957,7 @@ index 25f8092..88c83d6 100644
 +        if (!resources_.pool) check(cudaFree(warm_image), "release warm-up image");
 +    }
 +
++#include "reuse_host.cuh"
 +    EngineResources resources_;
 +    nrlog::FrameClock clock_;   // after resources_: destroyed before the stream
 +    bool capturing_ = false, calibrated_loaded_ = false, calibration_file_ = false, small_padding_ = false;
