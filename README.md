@@ -106,7 +106,7 @@ inside: no weights file to add (§N16).
 ## Into a game
 
 **LarpMoreBetter 0.9.0 as released**: the test package goes into its `mods` folder; its `README.txt` says
-the rest. It is in this repository's releases (pre-release `v0.2.0-test2`); to build it: `loader\build.ps1`, then `loader\package.ps1`.
+the rest. It is in this repository's releases (pre-release `v0.2.0-test3`); to build it: `loader\build.ps1`, then `loader\package.ps1`.
 
 In other hosts the DLL goes where the host loads it; one built without the model needs `model_dwconv.fp16` and its
 calibration files beside it.
