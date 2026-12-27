@@ -807,7 +807,7 @@ range gives the same picture bit for bit. "Old" means a path kept for comparison
 | `NR_SELFTUNE=1` | off | NGX layer: the search of a plan while frames run; `NR_SELFTUNE_STORE=<folder>`; `_DEFAULT`, `_MARGIN_MB`, `_PAIRS`, `_PLANS`, `_WAIT`: `ngx/src/selftune.cpp` | §N17 |
 | `NR_PADDING=small` | off | Working size rounded up to 64 both ways; changes the picture a little | §N16 |
 | `NR_RESOLUTION=half` | off | The network at half resolution; hidden option | §N17 |
-| `NR_REUSE=1` | off | Half of the global blocks a frame, the rest from the last one: another picture | `reuse_host.cuh` |
+| `NR_REUSE=1` | off; `nr_set_reuse` live | Half of the global blocks a frame, the rest from the last one: another picture | `reuse_host.cuh` |
 | `NR_FALLBACK=1`, `2` | off; 1 in the one-file DLL (DECISIONS §D43) | The fallback chain; 2: each path also at half resolution | §N17 |
 | `NR_FAIL_AT=<step>[:<n>]` | off | Forced failures in the chain's engines | §N17 |
 | `NR_BLAS_EAGER=1` | off | cuBLAS created at creation instead of on first use | §N16 |

@@ -1,4 +1,4 @@
-// What the player can set: the switch, the split view, the intensity and the model's own controls (docs/DECISIONS.md D55).
+// What the player can set: the switch, the split view, the faster mode (D62), the intensity and the model's own controls (docs/DECISIONS.md D55).
 // Kept in dlss5-loader.ini beside the DLL; the file is read again whenever it changes, and written when the panel changes
 // something. Every change acts on the next frame.
 #pragma once
@@ -7,7 +7,7 @@
 
 namespace settings {
 enum Row {
-    ON, SPLIT, INTENSITY,
+    ON, SPLIT, FAST, INTENSITY,
     STYLE, TONE, STRUCTURE, SKIN,
     ROWS
 };

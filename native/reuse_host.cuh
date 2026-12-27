@@ -2,7 +2,7 @@
     // Which engines can: the global stage in one state from its down linear to its up linear, on this project's kernels.
     void reuse_setup(int tokens) {
         const char* on = std::getenv("NR_REUSE");
-        if (!on || std::atoi(on) == 0) return;
+        if (on ? std::atoi(on) == 0 : reuse_wanted.load() < 0) return;   // nr_set_reuse was called: the graphs are made, on or off
         const bool fm = global_e4_ && global_fm_ && global_folded(), half = !fp8_ && g16_ && g16_down_[levels - 1] && g16_up_[levels - 1];
         if (!(fm || half) || ptx_stage_ || ptx8_stage_ || ptx_natural_ || stats_ || global_skip_ || global_.size() != 8) {
             nrlog::line("NR_REUSE: not used, a switch replaced the global blocks' kernels");
@@ -23,6 +23,18 @@
             check(upload(device, product.data(), product.size() * sizeof(float)), "upload the gains' product");
             reuse_gain_[half_of] = device;
         }
+        reuse_cells_ = static_cast<int>(cells);
+        reuse_before_ = resources_.allocate<Half>(cells);
+        reuse_sums_ = resources_.allocate<float2>(1);
+        reuse_count_ = resources_.allocate<unsigned>(1);
+        check(cudaMemsetAsync(reuse_before_, 0, cells * sizeof(Half), stream()), "clear the reuse buffers");
+        check(cudaMemsetAsync(reuse_sums_, 0, sizeof(float2), stream()), "clear the reuse buffers");
+        check(cudaMemsetAsync(reuse_count_, 0, sizeof(unsigned), stream()), "clear the reuse buffers");
+        void* pinned = nullptr;
+        check(cudaHostAlloc(&pinned, sizeof(unsigned long long), cudaHostAllocMapped), "allocate the reuse flag");
+        resources_.pinned.push_back(pinned);
+        reuse_told_ = static_cast<unsigned long long*>(pinned);
+        *reuse_told_ = 0;
         reuse_on_ = true;
     }
     // store, apply: -1, or which four blocks' D.
@@ -38,6 +50,8 @@
         const int tokens = w * h;
         auto run = [&](int from) { for (int b = from; b < from + 4; ++b) transform(states_[levels], w, h, global_[b]); };
         if (!reuse_on_) { for (const auto& block : global_) transform(states_[levels], w, h, block); return; }
+        global_moved<<<64, threads, 0, stream()>>>(fp8_ ? global_state_fm_ : g16_state_, reuse_before_, reuse_sums_, reuse_cells_);
+        global_moved_tell<<<1, 1, 0, stream()>>>(reuse_sums_, reuse_count_, reuse_told_);
         if (reuse_phase_ == 2) {
             reuse_step(tokens, -1, 0, true);
             // INT8: the image that block 3's last epilogue would have written.
@@ -84,6 +98,16 @@
     // The graph of this frame. `history`: the frame has one.
     cudaGraphExec_t reuse_pick(bool history) {
         if (!reuse_on_) return resources_.replay;
+        const unsigned long long told = *const_cast<const volatile unsigned long long*>(reuse_told_);
+        const unsigned number = static_cast<unsigned>(told >> 32), bits = static_cast<unsigned>(told);
+        float ratio;
+        std::memcpy(&ratio, &bits, sizeof(ratio));
+        if (number != reuse_read_ && ratio > 0.25f) {   // moved by more than half of its size (docs/reports/lab/cache.md, section 4)
+            reuse_full_ = 2;
+            if (history && ++reuse_jumps_ <= 20) nrlog::line("NR_REUSE: the picture jumped (%.2f): two full frames", std::sqrt(ratio));
+        }
+        reuse_read_ = number;
+        if (reuse_wanted.load() == 0) return reuse_replay_[0];   // switched off: the full frame, which keeps both halves fresh
         if (!history) reuse_full_ = 2;   // the first frame, and the next, whose input is the first with a history
         if (reuse_full_ > 0) { --reuse_full_; return reuse_replay_[0]; }
         reuse_odd_ = !reuse_odd_;
@@ -93,4 +117,9 @@
     int reuse_phase_ = 0, reuse_full_ = 0;   // the pass that is recorded: 0 full, 1 even, 2 odd; full frames still to come
     Half *reuse_entry_ = nullptr, *reuse_delta_[2] = {};
     float* reuse_gain_[2] = {};
+    int reuse_cells_ = 0;
+    Half* reuse_before_ = nullptr;           // global_moved
+    float2* reuse_sums_ = nullptr;
+    unsigned *reuse_count_ = nullptr, reuse_read_ = 0, reuse_jumps_ = 0;
+    unsigned long long* reuse_told_ = nullptr;
     cudaGraphExec_t reuse_replay_[3] = {};

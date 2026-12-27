@@ -28,6 +28,7 @@ struct Api {
     const char*(__cdecl* path)(void*) = nullptr;
     void*(__cdecl* buffer)(void*, uint32_t, uint32_t*) = nullptr;
     const char*(__cdecl* error)() = nullptr;
+    void(__cdecl* set_reuse)(int) = nullptr;   // nr_set_reuse; an engine without it has no faster mode
 } api;
 
 enum { SLOTS = 4, VECTORS = 6 };
@@ -133,6 +134,7 @@ bool load() {
     take(a.set_intensity, "nr_d3d12_set_intensity"); take(a.set_params, "nr_d3d12_set_params"); take(a.engine_time, "nr_d3d12_engine_time");
     take(a.path, "nr_d3d12_path"); take(a.buffer, "nr_d3d12_buffer"); take(a.error, "nr_d3d12_error"); take(a.create, "nr_d3d12_create");
     if (!all) { fail("the engine beside this file is another version%s", ""); return false; }
+    a.set_reuse = reinterpret_cast<decltype(a.set_reuse)>(GetProcAddress(m, "nr_set_reuse"));
     api = a;
     return true;
 }
@@ -180,6 +182,7 @@ DWORD WINAPI make(void* p) {
     if (load()) {
         wchar_t weights[MAX_PATH * 2 + 40];   // a file there wins; else the model inside the DLL
         swprintf_s(weights, L"%smodel_dwconv.fp16", folder);
+        if (api.set_reuse) api.set_reuse(settings::now().v[settings::FAST] >= 0.5f);   // before the engine is made: then it can be switched
         failed = api.create(weights, want->device.Get(), want->w, want->h, want->vw, want->vh, &made);
     }
     ComPtr<ID3D12Fence> fence;
@@ -252,6 +255,12 @@ void tell_settings() {
     told = v;
     const settings::Values s = settings::now();
     api.set_intensity(bridge, s.v[settings::INTENSITY]);
+    static int fast_was = -1;
+    if (const int fast = s.v[settings::FAST] >= 0.5f; fast != fast_was) {
+        if (api.set_reuse) api.set_reuse(fast);
+        diag::event("faster mode %s%s", fast ? "on" : "off", api.set_reuse ? "" : ": this engine has none");
+        fast_was = fast;
+    }
     NrParams p = {sizeof p};
     p.style = s.v[settings::STYLE]; p.tone = s.v[settings::TONE]; p.structure = s.v[settings::STRUCTURE];
     p.skin = settings::value(s, settings::SKIN);

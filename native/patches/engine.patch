@@ -232,10 +232,10 @@ index ed96cc0..a69d534 100644
 +popd
 +exit /b 1
 diff --git a/native/engine.cu b/native/engine.cu
-index 25f8092..1e45699 100644
+index 25f8092..a88a038 100644
 --- a/native/engine.cu
 +++ b/native/engine.cu
-@@ -1,591 +1,5559 @@
+@@ -1,591 +1,5565 @@
 -#include "nr.h"
 -
 -#include <cuda_fp16.h>
@@ -838,6 +838,7 @@ index 25f8092..1e45699 100644
 +#include <map>
 +
 +#include <algorithm>
++#include <atomic>
 +#include <array>
 +#include <cmath>
 +#include <cstring>
@@ -915,6 +916,7 @@ index 25f8092..1e45699 100644
 +constexpr int threads = 256;
 +constexpr int levels = 5;
 +thread_local std::string last_error;
++std::atomic<int> reuse_wanted{-1};   // nr_set_reuse
 +
 +void check(cudaError_t error, const char* action) {
 +    if (error != cudaSuccess) {
@@ -968,6 +970,7 @@ index 25f8092..1e45699 100644
 +        if (graph) cudaGraphDestroy(graph);
 +        for (cudaGraphExec_t x : more_replays) cudaGraphExecDestroy(x);   // NR_REUSE
 +        for (cudaGraph_t x : more_graphs) cudaGraphDestroy(x);
++        for (void* x : pinned) cudaFreeHost(x);
 +#ifndef NR_NO_CUBLAS
 +        if (blas) cublasDestroy(blas);
 +#endif
@@ -1091,6 +1094,7 @@ index 25f8092..1e45699 100644
 +    cudaGraphExec_t replay = nullptr;
 +    std::vector<cudaGraph_t> more_graphs;           // NR_REUSE: the even and the odd frame
 +    std::vector<cudaGraphExec_t> more_replays;
++    std::vector<void*> pinned;                      // and its flag, in the host's memory
 +    cublasHandle_t blas = nullptr;
 +    ptx::Modules ptx;   // nr-dropin's PTX kernels, loaded at creation for the stages NR_PTX names (ptx.cuh)
 +    std::vector<void*> memory;
@@ -6349,6 +6353,8 @@ index 25f8092..1e45699 100644
 +    }
 +}
 +
++extern "C" void nr_set_reuse(int on) { reuse_wanted = on != 0; }
++
 +extern "C" int nr_set_params(void* engine, const NrParams* params) {
 +    try {
 +        if (!engine) throw std::runtime_error("missing engine");
@@ -6799,7 +6805,7 @@ index 9f82852..998dc9f 100644
 +__device__ __forceinline__ unsigned ld16(const Byte* p) { return *reinterpret_cast<const unsigned short*>(p); }
 +__device__ __forceinline__ void st16(Byte* p, unsigned v) { *reinterpret_cast<unsigned short*>(p) = static_cast<unsigned short>(v); }
 diff --git a/native/nr.h b/native/nr.h
-index 6031fb9..63f1108 100644
+index 6031fb9..a982b4a 100644
 --- a/native/nr.h
 +++ b/native/nr.h
 @@ -16,7 +16,7 @@
@@ -6827,7 +6833,7 @@ index 6031fb9..63f1108 100644
  // Submit serially and keep frame allocations alive until the stream finishes.
  NR_API int nr_create(const wchar_t* weights, int cuda_device, uint32_t width,
                       uint32_t height, void** engine);
-@@ -43,6 +48,88 @@ NR_API int nr_enqueue(void* engine, const NrFrame* frame);
+@@ -43,6 +48,93 @@ NR_API int nr_enqueue(void* engine, const NrFrame* frame);
  NR_API void nr_destroy(void* engine);
  NR_API const char* nr_error(void);
  
@@ -6912,6 +6918,11 @@ index 6031fb9..63f1108 100644
 +// kilobytes on the engine's stream and rebuilds nothing; calling it with the same values costs nothing. Same thread
 +// rules as nr_enqueue.
 +NR_API int nr_set_params(void* engine, const NrParams* params);
++
++// Half of the global blocks each frame, the other half from the frame before: faster, another picture (docs/reports/lab/cache.md).
++// For every engine of the process, from any thread. Call it once before nr_create, with 0 or 1, and the engines made after it can be
++// switched while they run; never called, only the environment variable NR_REUSE=1 turns it on.
++NR_API void nr_set_reuse(int on);
 +
  #ifdef __cplusplus
  }

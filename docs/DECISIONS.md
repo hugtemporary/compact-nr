@@ -483,6 +483,10 @@ card shows that AMD's shader compiler is what holds us back.
 ### D61. We set the values of the controls, not the hosts (2026-12-27, user)
 The five settings of D55 are to be fixed by us as soon as possible. `NR_NGX_CONTROLS` (a host's `DLSSNR.*` controls act) therefore stays off by default: hosts send values made for another network.
 
+### D62. The faster mode goes to the testers as a switch, off by default (2026-12-27, user)
+`NR_REUSE` (docs/reports/lab/cache.md): half of the global blocks each frame. The loader's panel gets one row for it beside the five settings of D55, since it is a matter of speed and is best judged
+by switching it during play. On by default only once it has been seen in the game.
+
 ### D13. External checkouts live in `third_party/`, untracked (2026-12-22)
 `third_party/open-dlss` at `b9d4f7e8dc04a946a60207db73330177a586f1f1`, the commit Bandaid's bridge was written
 against. `third_party/larp-more-better` at `82a3657` (release v0.8.1).

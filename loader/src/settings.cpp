@@ -12,6 +12,7 @@ namespace settings {
 const Range ranges[ROWS] = {
     {"enabled", "Neural rendering", 0, 1, 1, 1, true},
     {"split", "Compare (left: game, right: network)", 0, 1, 1, 0, true},
+    {"fast", "Faster (reuses part of the last frame)", 0, 1, 1, 0, true},
     {"intensity", "Intensity", 0, 0.05f, 40, 1.25f, false},
     {"style", "Style", 0, 1, 2, 2, false},
     {"tone", "Local tone", 0, 0.05f, 40, 1, false},

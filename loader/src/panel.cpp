@@ -29,7 +29,7 @@ uint64_t image_version = 0;
 
 // --- The rows: the settings, then the actions.
 enum { MARK_ROW = 1000, RECORD_ROW, REPORT_ROW };
-const int rows[] = {ON, INTENSITY, SPLIT, STYLE, TONE, STRUCTURE, SKIN, MARK_ROW, RECORD_ROW, REPORT_ROW};
+const int rows[] = {ON, INTENSITY, SPLIT, FAST, STYLE, TONE, STRUCTURE, SKIN, MARK_ROW, RECORD_ROW, REPORT_ROW};
 const int ROW_COUNT = int(sizeof rows / sizeof *rows);
 int chosen = 0;
 std::atomic<int> pressed[4]{};            // keys of press(), taken in turn

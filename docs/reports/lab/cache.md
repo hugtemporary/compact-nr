@@ -11,7 +11,7 @@ PyTorch in FP16; section 6 is the engine, where a first form was built the same 
 3. **Best fixed schedule: each global block every second frame, half of the blocks in turn.** It saves half of the stage on every frame. On all eight clips its mean error is 4 to 22 times lower than that of the FP8 path
    we ship. Every third frame still beats FP8 on all eight.
 4. **Driving is not the hard case.** Fast camera turns on foot and sudden changes are. A jump detector that forces a full pass fixes the sudden changes.
-5. **What it brings, measured in the engine**: 6.21 to 5.54 ms on the FP8 path, 8.41 to 7.43 on the RTX 30's path (on this RTX 5060). Off by default; a hard cut without a reset flag is not caught yet.
+5. **What it brings, measured in the engine**: 6.21 to 5.54 ms on the FP8 path, 8.41 to 7.43 on the RTX 30's path (on this RTX 5060). Off by default. A hard cut without a reset flag costs one bad frame.
 
 ## The test
 
@@ -144,14 +144,14 @@ A counter on the CPU picks one. With only "full" and "cached", slow and fast fra
 - Card memory: 12 to 20 MB more. Switched off, the bytes are the released DLL's on the three paths at three sizes; switched on, the first two frames are the full network's.
 - Not run: the pictures with the 16-channel ends as well, the race checkers on the two extra graphs, the RTX 20 and the RTX 40 images, half resolution, a game.
 
-**Left to build: the jump.** It is measured on the card. The simplest use of it is to
-read the answer without waiting and act on the next frame, which leaves one bad frame at a cut; the conditional node would leave none, for its 0.15 ms.
+**The jump** is measured on the card. The CPU reads the answer at the next frame without waiting, and then asks for two full frames. On three hard cuts without a reset flag, the change the cache makes to the
+FP8 picture is 33 to 70 on the frame of the cut, 4 to 8 on the next and 2 to 3 after that; without the detector PyTorch had 42, 27 and 32 on the first three. The conditional node would spare the first one too, for its 0.15 ms.
 
 Then, if it holds: the 512-channel level in the same rotation.
 
 ## Not known yet
 
-- How often games cut without telling: until the jump is built, such a cut costs two or three bad frames.
+- How often games cut without telling, and how often the detector fires in play for nothing.
 - How it looks in motion. No eye has judged it; the numbers say it should be below what FP8 already does, except for the soft patches.
 - Other games, 60 fps, sizes other than 1080p. The clips are compressed video with estimated vectors, not a game's own.
 

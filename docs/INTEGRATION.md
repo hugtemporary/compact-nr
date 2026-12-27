@@ -686,7 +686,7 @@ host's own code count.
 0.7 GB is free, FP16 0.8). Switched off for 5 s, the engine gives its memory back. A failure, or no answer within 3 s, is final for the run.
 
 **Panel** (`panel.cpp`): F2, which the released host leaves free (it uses F5 to F11 and Ctrl+F12), or `key` in
-`mods\dlss5-loader.ini`. The switch, a split view, the intensity, style, local tone, structure and skin structure (§D55), by the
+`mods\dlss5-loader.ini`. The switch, a split view, the faster mode (§D62), the intensity, style, local tone, structure and skin structure (§D55), by the
 arrow keys, which the host does not see meanwhile. The same values in that file, read again whenever it is saved.
 Default intensity 1.25 (§D47).
 

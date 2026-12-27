@@ -24,6 +24,8 @@ IN THE GAME
   F2 opens and closes the panel. Up/Down choose, Left/Right change (Shift: five steps), Enter switches, Backspace puts
   the default back. Another key: "key = F3" in mods\dlss5-loader.ini.
   "Compare" shows the game's picture on the left half and the network's on the right.
+  "Faster" (new, off at first) reuses part of the work of the last frame: about 0.7 ms less a frame on an RTX 5060 Laptop. The picture
+  changes a little. Please switch it on and off while you move and tell us if you see flicker, trails or patches of wrong tone.
   Five settings change the picture: Intensity (how much the network changes it), Style (0, 1 or 2), Local tone, Structure
   and Skin structure (faces; it follows Structure until you move it).
 
