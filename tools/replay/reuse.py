@@ -17,7 +17,11 @@ Arms: see ARMS. "none" (nothing reused) must equal the baseline bit for bit. "no
 draw: what the picture owes to chance. "skip" replaces every ffn() and attn() of the bottleneck by zero.
 S<blocks>@N, as S2-5-7f@4: the blocks named (f or a: that half alone) are cached and each computed again every N frames, in turn, so
 that the work of a frame stays even; T<blocks>@N: all of them on the same frame;
-two schedules are joined by a +. The other blocks run every frame.
+two schedules are joined by a +.
+X<d>, as X0.4: everything is reused until the bottleneck's input has moved by more than d of its size since the last full frame, then everything
+is computed. <arm>!<d>: that arm, and three full frames when the input has moved by more than d since the frame before (a cut). Column "work":
+the part of the half-blocks that was computed.
+A case may also be the folder of any sequence (seqio.py). The other blocks run every frame.
 --blocks: what each half-block of the full network adds to the bottleneck's output and how much of it changes over 1, 2, 4 and 8
 frames: sizes of the raw result times the gains behind it, over the size of the output (RMS over all tokens and channels).
 --stack NAME=FILE.npy adds the uint8 stack of another path (replay.py --keep) as an arm.
@@ -66,6 +70,9 @@ ARMS = {
 
 def arm(name):
     """ARMS, or a schedule S<blocks>@N or T<blocks>@N."""
+    name = name.partition("!")[0]
+    if name[0] == "X" and name not in ARMS:
+        return lambda n, i, p: False, False                                # Bottleneck decides
     if name in ARMS or name[0] not in "ST" or "@" not in name:
         return ARMS[name]
     turn = {}
@@ -116,11 +123,22 @@ class Bottleneck(torch.nn.Module):
             if odd:
                 s["cache"].update(s["next"])
                 s["next"] = {}
+        full = False
+        if s is not None and (s.get("drift") or s.get("jump")) and s["n"] >= 0:
+            far = lambda old: float((x - old).float().norm() / x.float().norm())      # noqa: E731
+            if s["n"] and s["jump"] and far(s["before"]) > s["jump"]:
+                s["hold"] = 3                                               # and two more: the history settles
+            full = s["n"] < s["settle"] or s.get("hold", 0) > 0 or bool(s["drift"] and far(s["at_full"]) > s["drift"])
+            s["hold"] = s.get("hold", 0) - 1
+            s["before"] = x
+            if full:
+                s["at_full"] = x
         for i, block in enumerate(self.blocks):
             for part, run, gain in (("f", block.ffn, block.ffn_gain), ("a", block.attn, block.attn_gain)):
-                if s is None or (s["n"] >= 0 and (s["n"] < s["settle"] or s["fresh"](s["n"], i, part))):
+                if s is None or (s["n"] >= 0 and (full or s["n"] < s["settle"] or s["fresh"](s["n"], i, part))):
                     y = run(x, first)
                     if s is not None:
+                        s["work"] = s.get("work", 0) + 1
                         s["cache"][i, part] = y
                     elif self.kept is not None:
                         parts[i, part] = y
@@ -246,7 +264,8 @@ def main():
     if args.blocks:
         reuse.kept = []
     names = ["base"] + [a for a in args.arms.split(",") if a]
-    state = {a: dict(n=0, cache={}, fresh=arm(a)[0], grid=None, pipe=a[0] == "P", next={}, settle=args.settle) if a in ARMS or "@" in a else dict(n=-1, grid=None) if a == "skip" else None for a in names}
+    dynamic = lambda a: dict(drift=float(a[1:].partition("!")[0]) if a[0] == "X" else 0, jump=float(a.partition("!")[2] or 0))  # noqa: E731
+    state = {a: dict(**dynamic(a), n=0, cache={}, fresh=arm(a)[0], grid=None, pipe=a[0] == "P", next={}, settle=args.settle) if a in ARMS or "@" in a or "!" in a or a[0] == "X" else dict(n=-1, grid=None) if a == "skip" else None for a in names}
     stacks = {s.partition("=")[0]: np.load(s.partition("=")[2], mmap_mode="r") for s in args.stack}
     history, scores = dict.fromkeys(names), {a: Score() for a in [*names[1:], *stacks]}
     check = np.load(args.check, mmap_mode="r") if args.check else None
@@ -298,10 +317,11 @@ def main():
                   arms={a: s.summary(skip, args.case.startswith("pairs")) for a, s in scores.items()}, per_frame={a: s.rows for a, s in scores.items()})
     print(f"{args.case}: {len(jobs)} frames, mean motion {report['mean_motion_px']:.2f} px, peak {report['peak_mb']} MB"
           + (f", values that differ from {args.check.name}: {differ}" if check is not None else ""))
-    print("| arm | mse | worst frame | worst tile | max | shift | flick | ev/odd | nyq | nyq tile | nyq ratio |")
+    print("| arm | mse | worst frame | worst tile | max | shift | flick | ev/odd | nyq | nyq tile | nyq ratio | work |")
     for a, s in report["arms"].items():
+        s["work"] = (state.get(a) or {}).get("work", 0) / 16 / len(jobs)
         print(f"| {a} | {s['mse']:.2e} | {s['worst']:.2e} ({s['worst_k']}) | {s['tile']:.1e} | {s['max']:.0f} | {s['shift']:+.2f} | {s['flick']:.2f} | {s['ev_odd']:.2f} | "
-              f"{s.get('nyq', 0):.3f} | {s.get('nyq_tile', 0):.2f} | {s.get('nyq_ratio', 0):.1f} |")
+              f"{s.get('nyq', 0):.3f} | {s.get('nyq_tile', 0):.2f} | {s.get('nyq_ratio', 0):.1f} | {s['work']:.2f} |")
     if args.case.startswith("cut"):
         for a in scores:
             print(a, "mse per frame from the cut:", " ".join(f"{r['mse']:.1e}" for r in scores[a].rows[16:28]))
